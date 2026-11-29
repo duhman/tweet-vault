@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+This file provides guidance for coding agents working with code in this repository.
 
 ## Overview
 
@@ -73,7 +73,7 @@ Cron schedules contain project-specific function URLs and invocation headers. Ap
 
 | Path                                 | Purpose                              |
 | ------------------------------------ | ------------------------------------ |
-| `mcp-server/index.ts`                | MCP server (9 tools for Codex)       |
+| `mcp-server/index.ts`                | MCP server (9 tools for agents)      |
 | `scripts/sync-from-bird.ts`          | Canonical sync for bookmarks + likes |
 | `src/process/*.ts`                   | Processing helpers (tweets, links)   |
 | `src/utils/supabase.ts`              | Supabase client utilities            |
