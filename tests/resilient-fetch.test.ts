@@ -2484,6 +2484,239 @@ test("Bird preserves ECONNRESET across 404 fallbacks for auth and bookmarks whil
   }
 });
 
+test("Bird preserves mid-body ECONNRESET across 404 fallbacks on loopback for bookmarks and auth while keeping HTTP priority", async () => {
+  let mode: "bookmarks-recover" | "bookmarks-exhaust" | "bookmarks-priority" | "auth-recover" = "bookmarks-recover";
+  let retryAttempt = 0;
+  let bookmarkReqOnAttempt = 0;
+  let authReqOnAttempt = 0;
+
+  const server = createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (mode === "auth-recover") {
+      if (url.includes("/i/api/account/settings.json")) {
+        authReqOnAttempt += 1;
+        if (retryAttempt === 0) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write('{"screen_name":');
+          setTimeout(() => res.socket?.destroy(), 10);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        );
+        return;
+      }
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+
+    if (!url.includes("/Bookmarks")) {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+
+    bookmarkReqOnAttempt += 1;
+    if (mode === "bookmarks-recover") {
+      if (retryAttempt === 0) {
+        if (bookmarkReqOnAttempt === 1) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write('{"data":');
+          setTimeout(() => res.socket?.destroy(), 10);
+          return;
+        }
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: { bookmark_timeline_v2: { timeline: { instructions: [] } } },
+        }),
+      );
+      return;
+    }
+
+    if (mode === "bookmarks-exhaust") {
+      if (bookmarkReqOnAttempt % 2 === 1) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"data":');
+        setTimeout(() => res.socket?.destroy(), 10);
+        return;
+      }
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+
+    // bookmarks-priority: QID #1 mid-body reset, QID #2 HTTP 500
+    if (bookmarkReqOnAttempt === 1) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"data":');
+      setTimeout(() => res.socket?.destroy(), 10);
+      return;
+    }
+    res.writeHead(500, { "content-type": "text/plain" });
+    res.end("server error");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const serverUrl = `http://127.0.0.1:${address.port}`;
+  const savedNodeEnv = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+
+  try {
+    const rewriteFetch: FetchLike = (input, init) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const parsed = new URL(rawUrl);
+      return fetch(`${serverUrl}${parsed.pathname}${parsed.search}`, init);
+    };
+
+    // 1. Bookmarks mid-body ECONNRESET -> fallback 404 + discovery 404 -> retries and recovers
+    mode = "bookmarks-recover";
+    retryAttempt = 0;
+    bookmarkReqOnAttempt = 0;
+    const bmClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 250,
+    });
+    attachBodySafeFetchTimeout(bmClient, 250, rewriteFetch);
+    const bmDelays: number[] = [];
+    const bmRes = await withTransientRetry(
+      () => fetchTimeline(bmClient, "bookmark", { count: 1, fetchAll: false }),
+      {
+        label: "twitter-bookmarks",
+        maxAttempts: 4,
+        baseDelayMs: 5,
+        sleep: async (ms) => {
+          bmDelays.push(ms);
+          retryAttempt += 1;
+          bookmarkReqOnAttempt = 0;
+        },
+        logger: () => {},
+      },
+    );
+    assert.equal(bmDelays.length, 1);
+    assert.deepEqual(bmRes.tweets, []);
+
+    // 2. Exhausted mid-body ECONNRESET -> 404 classifies as econnreset retryable=true
+    mode = "bookmarks-exhaust";
+    retryAttempt = 0;
+    bookmarkReqOnAttempt = 0;
+    const exhaustClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 250,
+    });
+    attachBodySafeFetchTimeout(exhaustClient, 250, rewriteFetch);
+    let caughtExhaust: unknown;
+    try {
+      await fetchTimeline(exhaustClient, "bookmark", { count: 1, fetchAll: false });
+    } catch (error) {
+      caughtExhaust = error;
+    }
+    assert.ok(caughtExhaust);
+    assert.deepEqual(classifySyncFailure("twitter_bookmarks", caughtExhaust), {
+      failureClass: "econnreset",
+      retryable: true,
+    });
+
+    // 3. Auth mid-body ECONNRESET -> fallback 404s + /home 404 -> retries and recovers
+    mode = "auth-recover";
+    retryAttempt = 0;
+    authReqOnAttempt = 0;
+    const authClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 250,
+    });
+    attachBodySafeFetchTimeout(authClient, 250, rewriteFetch);
+    const authDelays: number[] = [];
+    const authRes = await withTransientRetry(
+      async () => {
+        const resolved = await resolveCurrentUser(authClient as any, async () => null);
+        if (
+          !resolved.success &&
+          (resolved.error ||
+            (resolved as { transportError?: unknown }).transportError !== undefined)
+        ) {
+          const rawTransportError = (resolved as { transportError?: unknown }).transportError;
+          const err =
+            rawTransportError instanceof Error
+              ? rawTransportError
+              : new Error(
+                  resolved.error || "Twitter authentication failed",
+                  rawTransportError !== undefined ? { cause: rawTransportError } : undefined,
+                );
+          if (isTransientNetworkError(err)) {
+            throw err;
+          }
+        }
+        return resolved;
+      },
+      {
+        label: "twitter-auth",
+        maxAttempts: 4,
+        baseDelayMs: 5,
+        sleep: async (ms) => {
+          authDelays.push(ms);
+          retryAttempt += 1;
+          authReqOnAttempt = 0;
+        },
+        logger: () => {},
+      },
+    );
+    assert.equal(authDelays.length, 1);
+    assert.equal(authRes.success, true);
+    assert.equal(authRes.user?.username, "alice");
+
+    // 4. Priority: QID #1 mid-body ECONNRESET followed by QID #2 HTTP 500 stays non-retryable http_500
+    mode = "bookmarks-priority";
+    retryAttempt = 0;
+    bookmarkReqOnAttempt = 0;
+    const priorityClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 250,
+    });
+    attachBodySafeFetchTimeout(priorityClient, 250, rewriteFetch);
+    const priorityDelays: number[] = [];
+    let caughtPriority: unknown;
+    try {
+      await withTransientRetry(
+        () => fetchTimeline(priorityClient, "bookmark", { count: 1, fetchAll: false }),
+        {
+          label: "twitter-bookmarks",
+          maxAttempts: 4,
+          baseDelayMs: 5,
+          sleep: async (ms) => {
+            priorityDelays.push(ms);
+          },
+          logger: () => {},
+        },
+      );
+    } catch (error) {
+      caughtPriority = error;
+    }
+    assert.ok(caughtPriority);
+    assert.equal(priorityDelays.length, 0);
+    assert.equal((caughtPriority as { httpStatus?: number }).httpStatus, 500);
+    assert.deepEqual(classifySyncFailure("twitter_bookmarks", caughtPriority), {
+      failureClass: "http_500",
+      retryable: false,
+    });
+  } finally {
+    if (savedNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = savedNodeEnv;
+    }
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);

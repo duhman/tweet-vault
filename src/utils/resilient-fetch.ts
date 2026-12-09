@@ -32,6 +32,7 @@ export interface ResilientFetchOptions {
   allowedLogPaths?: ReadonlySet<string>;
   baseFetch?: FetchLike;
   onResponseHeaders?: (response: Response) => void;
+  onBodyError?: (error: unknown, response: Response) => void;
   sleep?: (ms: number) => Promise<void>;
   logger?: (message: string) => void;
 }
@@ -483,6 +484,7 @@ function wrapResponseWithBodyLifecycle(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   cleanup: () => void,
+  onError?: (error: unknown) => void,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let cleaned = false;
@@ -499,6 +501,7 @@ function wrapResponseWithBodyLifecycle(
         const reason = abortErrorFromSignal(signal);
         finish();
         void reader.cancel(reason).catch(() => undefined);
+        onError?.(reason);
         controller.error(reason);
         return;
       }
@@ -525,6 +528,7 @@ function wrapResponseWithBodyLifecycle(
         if (onAbort) signal.removeEventListener("abort", onAbort);
         finish();
         void reader.cancel(error).catch(() => undefined);
+        onError?.(error);
         controller.error(error);
       }
     },
@@ -623,6 +627,7 @@ export function createResilientFetch(
     options.baseFetch ??
     ((input, init) => fetch(input as Parameters<typeof fetch>[0], init));
   const onResponseHeaders = options.onResponseHeaders;
+  const onBodyError = options.onBodyError;
   const customSleep = options.sleep;
   const logger = options.logger ?? defaultLogger;
 
@@ -842,6 +847,7 @@ export function createResilientFetch(
         response.body,
         controller.signal,
         cleanup,
+        onBodyError ? (error) => onBodyError(error, response) : undefined,
       );
 
       return new Response(wrappedBody, {

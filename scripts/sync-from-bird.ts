@@ -204,6 +204,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
     lastPageSucceeded?: boolean;
   };
   const operationContextStorage = new AsyncLocalStorage<OperationContext>();
+  const responseContexts = new WeakMap<Response, OperationContext>();
   const discoverySingleRequestFetch = createResilientFetch({
     label: "twitter-http",
     timeoutMs,
@@ -215,6 +216,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
     if (!opContext) {
       return;
     }
+    responseContexts.set(response, opContext);
     if (response.ok) {
       return;
     }
@@ -247,12 +249,30 @@ export function attachBodySafeFetchTimeout<T extends object>(
       }
     }
   };
+  const onBodyError = (error: unknown, response: Response): void => {
+    const opContext =
+      responseContexts.get(response) ?? operationContextStorage.getStore();
+    if (!opContext) {
+      return;
+    }
+    if (opContext.latchTimelineStatus) {
+      opContext.lastPageSucceeded = false;
+    }
+    if (
+      opContext.terminalStatus === undefined &&
+      opContext.transientTransportError === undefined &&
+      isTransientNetworkError(error)
+    ) {
+      opContext.transientTransportError = error;
+    }
+  };
   const clientSingleRequestFetch = createResilientFetch({
     label: "twitter-http",
     timeoutMs,
     maxAttempts: 1,
     baseFetch,
     onResponseHeaders,
+    onBodyError,
   });
 
   const startOperationBudget = (opContext: OperationContext): void => {
