@@ -3,7 +3,7 @@ import {
   getConfiguredEmbeddingProviderName,
   getEmbeddingProviderMetadata,
 } from "../../shared/processing.js";
-import { getStats, getSupabaseClient } from "./supabase.js";
+import { getStats, getSupabaseClient, withHttpStatus } from "./supabase.js";
 import { createResilientFetch } from "./resilient-fetch.js";
 
 export interface VaultHealthSync {
@@ -77,8 +77,8 @@ async function countRows(table: string, applyFilter: (builder: any) => any): Pro
     count: "exact",
     head: true,
   });
-  const { count, error } = await applyFilter(base);
-  if (error) throw error;
+  const { count, error, status } = await applyFilter(base);
+  if (error) throw withHttpStatus(error, status);
   return count ?? 0;
 }
 
@@ -121,7 +121,7 @@ export async function getVaultHealth(options: {
   ]);
 
   if (recentSyncResult.error) {
-    throw recentSyncResult.error;
+    throw withHttpStatus(recentSyncResult.error, recentSyncResult.status);
   }
 
   let cronJobs: VaultHealthCronRun[] = [];

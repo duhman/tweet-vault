@@ -133,13 +133,37 @@ export function attachBodySafeFetchTimeout<T extends object>(
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   baseFetch?: FetchLike,
 ): T {
-  (client as { fetchWithTimeout?: FetchLike }).fetchWithTimeout =
-    createResilientFetch({
-      label: "twitter-http",
-      timeoutMs,
-      maxAttempts: 1,
-      baseFetch,
-    });
+  const target = client as {
+    fetchWithTimeout?: FetchLike;
+    refreshQueryIds?: () => Promise<void>;
+  };
+  target.fetchWithTimeout = createResilientFetch({
+    label: "twitter-http",
+    timeoutMs,
+    maxAttempts: 1,
+    baseFetch,
+  });
+  if (typeof target.refreshQueryIds === "function") {
+    const originalRefresh = target.refreshQueryIds.bind(client);
+    target.refreshQueryIds = async () => {
+      if (timeoutMs <= 0) {
+        await originalRefresh().catch(() => undefined);
+        return;
+      }
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          originalRefresh().catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timerId = setTimeout(resolve, timeoutMs);
+            (timerId as { unref?: () => void }).unref?.();
+          }),
+        ]);
+      } finally {
+        if (timerId !== undefined) clearTimeout(timerId);
+      }
+    };
+  }
   return client;
 }
 
@@ -327,6 +351,18 @@ export function classifySyncFailure(
       failureClass,
       retryable: stage !== "record_sync",
     };
+  }
+
+  if (typeof error === "object" && error !== null) {
+    const maybeStatus = (error as { status?: unknown }).status;
+    if (
+      typeof maybeStatus === "number" &&
+      Number.isInteger(maybeStatus) &&
+      maybeStatus >= 100 &&
+      maybeStatus <= 599
+    ) {
+      return { failureClass: `http_${maybeStatus}`, retryable: false };
+    }
   }
 
   const httpMatch = /\bhttp\s+([1-5]\d{2})\b/i.exec(message);

@@ -90,6 +90,21 @@ function chunk<T>(items: T[], size: number): T[][] {
   return result;
 }
 
+export function withHttpStatus(error: any, status?: number): any {
+  if (
+    error &&
+    typeof error === "object" &&
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599 &&
+    !("status" in error)
+  ) {
+    return Object.assign(error, { status });
+  }
+  return error;
+}
+
 // Writes rows in statements of at most `size` rows. A statement the database
 // cancels for running too long wrote nothing, so its rows are retried as two
 // halves, down to a single row. Any other error, and a timeout on a single
@@ -98,15 +113,17 @@ async function writeInBatches<T>(
   label: string,
   rows: T[],
   size: number,
-  write: (batch: T[]) => PromiseLike<{ error: any }>,
+  write: (batch: T[]) => PromiseLike<{ error: any; status?: number }>,
 ): Promise<void> {
   const pending = chunk(rows, size);
 
   while (pending.length > 0) {
     const batch = pending.shift() as T[];
-    const { error } = await write(batch);
+    const { error, status } = await write(batch);
     if (!error) continue;
-    if (error.code !== STATEMENT_TIMEOUT || batch.length === 1) throw error;
+    if (error.code !== STATEMENT_TIMEOUT || batch.length === 1) {
+      throw withHttpStatus(error, status);
+    }
 
     const half = Math.ceil(batch.length / 2);
     console.warn(
@@ -156,12 +173,12 @@ async function getExistingTweetIds(
   const existing = new Set<string>();
 
   for (const idChunk of chunk(tweetIds, INTERACTION_CHUNK_SIZE)) {
-    const { data, error } = await supabase
+    const { data, error, status } = await supabase
       .from("tweets")
       .select("tweet_id")
       .in("tweet_id", idChunk);
 
-    if (error) throw error;
+    if (error) throw withHttpStatus(error, status);
     for (const row of data ?? []) {
       if (row.tweet_id) existing.add(row.tweet_id);
     }
@@ -242,12 +259,16 @@ export async function insertMissingLinks(
 
   for (const linkChunk of chunk(normalizedLinks, LINK_CHUNK_SIZE)) {
     const tweetIds = [...new Set(linkChunk.map((link) => link.tweet_id))];
-    const { data: existingRows, error: existingError } = await supabase
+    const {
+      data: existingRows,
+      error: existingError,
+      status: existingStatus,
+    } = await supabase
       .from("links")
       .select("tweet_id,url,expanded_url")
       .in("tweet_id", tweetIds);
 
-    if (existingError) throw existingError;
+    if (existingError) throw withHttpStatus(existingError, existingStatus);
 
     // A link is stored when a stored row of the tweet has its url or its
     // target (expanded_url when present, else url). A tweet read with entity
@@ -318,12 +339,16 @@ async function writeTweetInteractions(
 
   for (const interactionChunk of chunk(filtered, INTERACTION_CHUNK_SIZE)) {
     const ids = [...new Set(interactionChunk.map((i) => i.tweet_id))];
-    const { data: existingRows, error: existingError } = await supabase
+    const {
+      data: existingRows,
+      error: existingError,
+      status: existingStatus,
+    } = await supabase
       .from("tweet_interactions")
       .select("tweet_id,interaction_type")
       .in("tweet_id", ids);
 
-    if (existingError) throw existingError;
+    if (existingError) throw withHttpStatus(existingError, existingStatus);
 
     const existingKeys = new Set<string>(
       (existingRows ?? []).map(
@@ -385,7 +410,7 @@ export async function insertMissingTweetInteractions(
 export async function recordSync(state: SyncStateInput): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase.from("sync_state").insert({
+  const { error, status } = await supabase.from("sync_state").insert({
     last_sync_at: state.last_sync_at,
     tweets_added: state.tweets_added,
     links_processed: state.links_processed,
@@ -397,7 +422,7 @@ export async function recordSync(state: SyncStateInput): Promise<void> {
 
   if (error) {
     console.error("Failed to record sync:", error);
-    throw error;
+    throw withHttpStatus(error, status);
   }
 }
 
@@ -510,9 +535,9 @@ export async function getTweetsWithoutEmbeddings(
     .range(options.offset ?? 0, (options.offset ?? 0) + limit - 1);
   if (!options.includeExisting) query = query.is("embedding", null);
 
-  const { data, error } = await query;
+  const { data, error, status } = await query;
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
   return (data ?? []).map((row: any) => ({
     id: row.id,
     tweet_id: row.tweet_id,
@@ -549,9 +574,9 @@ export async function getLinksWithoutEmbeddings(
     query = query.not("title", "is", null).is("embedding", null);
   }
 
-  const { data, error } = await query;
+  const { data, error, status } = await query;
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
   return (data ?? [])
     .map((row: any) => ({
       id: row.id,
@@ -577,7 +602,7 @@ export async function updateTweetEmbedding(
 ): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase
+  const { error, status } = await supabase
     .from("tweets")
     .update({
       embedding,
@@ -585,7 +610,7 @@ export async function updateTweetEmbedding(
     })
     .eq("tweet_id", tweetId);
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
 }
 
 export async function updateLinkEmbedding(
@@ -594,12 +619,12 @@ export async function updateLinkEmbedding(
 ): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase
+  const { error, status } = await supabase
     .from("links")
     .update({ embedding })
     .eq("id", linkId);
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
 }
 
 export async function getLinksWithoutMetadata(
@@ -607,14 +632,14 @@ export async function getLinksWithoutMetadata(
   retryCooldownHours = DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
 ): Promise<Link[]> {
   const supabase = getSupabaseClient();
-  const { data, error } = await supabase
+  const { data, error, status } = await supabase
     .from("links")
     .select("*")
     .is("title", null)
     .order("id", { ascending: true })
     .limit(Math.max(limit * 4, 200));
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
 
   return selectLinksForMetadataProcessing(
     (data ?? []).map((row: any) => ({
@@ -660,10 +685,10 @@ export async function updateLinkMetadata(
     updates.fetch_error = metadata.fetch_error ?? null;
   }
 
-  const { error } = await supabase
+  const { error, status } = await supabase
     .from("links")
     .update(updates)
     .eq("id", linkId);
 
-  if (error) throw error;
+  if (error) throw withHttpStatus(error, status);
 }

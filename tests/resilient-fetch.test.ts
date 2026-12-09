@@ -6,6 +6,8 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClient } from "@supabase/supabase-js";
+import { TwitterClient } from "@steipete/bird";
+import { upsertTweets } from "../src/utils/supabase.js";
 import {
   DEFAULT_BASE_DELAY_MS,
   DEFAULT_MAX_ATTEMPTS,
@@ -450,10 +452,11 @@ test("createResilientFetch enforces exact Prefer tokens and idempotent-only POST
   assert.deepEqual(seenSyncStateConn, ["close"]);
   assert.ok(insertRes.error, "plain insert should surface error without retrying");
 
-  // Partial Prefer header tokens MUST NOT mark ordinary POSTs retryable
+  // Partial or semicolon-parameterized Prefer tokens MUST NOT mark ordinary POSTs retryable
   for (const badPrefer of [
     "x-resolution=merge-duplicates",
     "resolution=merge-duplicates-extra",
+    "foo=bar; resolution=merge-duplicates",
   ]) {
     plainPostCalls = 0;
     await assert.rejects(
@@ -466,6 +469,17 @@ test("createResilientFetch enforces exact Prefer tokens and idempotent-only POST
     );
     assert.equal(plainPostCalls, 1, `Prefer=${badPrefer} must not retry`);
   }
+
+  // Comma-separated Prefer values containing exact resolution=merge-duplicates DO retry
+  const commaRes = await resilientFetch(
+    "https://example.supabase.co/rest/v1/tweets",
+    {
+      method: "POST",
+      headers: { Prefer: "return=representation, resolution=merge-duplicates" },
+      body: "[]",
+    },
+  );
+  assert.equal(commaRes.status, 200);
 
   // Upsert on tweets sends Prefer: resolution=merge-duplicates and DOES retry
   const upsertRes = await sb
@@ -818,7 +832,90 @@ test("classifySyncFailure marks record_sync non-retryable and classifies termina
   );
 });
 
-test("scheduled-sync.sh contract: kernel lockf, bounded curl deadline, SYNC_RESULT summary, umask 077, secret-free", async () => {
+test("attachBodySafeFetchTimeout bounds real TwitterClient query-ID refresh after 404", async () => {
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedGlobalFetch = globalThis.fetch;
+  delete process.env.NODE_ENV;
+
+  globalThis.fetch = ((_input: unknown, _init?: unknown) =>
+    new Promise<Response>(() => {})) as typeof fetch;
+
+  try {
+    const client = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 20,
+    });
+    attachBodySafeFetchTimeout(client, 20, async () =>
+      new Response("not found", { status: 404 }),
+    );
+
+    const startedAt = Date.now();
+    const res = await client.getBookmarks(1);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res.success, false);
+    assert.ok(
+      elapsedMs < 150,
+      `expected getBookmarks with stalled refreshQueryIds to settle quickly, took ${elapsedMs}ms`,
+    );
+  } finally {
+    globalThis.fetch = savedGlobalFetch;
+    if (savedNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = savedNodeEnv;
+    }
+  }
+});
+
+test("upsertTweets preserves HTTP status on 412/418/500 with timeout wording and classifySyncFailure marks non-retryable", async () => {
+  for (const status of [412, 418, 500]) {
+    const sb = createClient("https://example.supabase.co", "stub-key", {
+      db: { schema: "tweet_vault" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase",
+          maxAttempts: 2,
+          baseDelayMs: 1,
+          sleep: async () => {},
+          logger: () => {},
+          baseFetch: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if ((init?.method ?? "GET").toUpperCase() === "GET" && url.includes("select=tweet_id")) {
+              return new Response(JSON.stringify([]), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ message: "request timed out" }), {
+              status,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }) as typeof fetch,
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await upsertTweets(
+        [{ tweet_id: "1", author_username: "alice", content: "hello" }],
+        sb as any,
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    assert.ok(caught, `expected HTTP ${status} to throw`);
+    assert.equal((caught as { status?: number }).status, status);
+    assert.deepEqual(classifySyncFailure("upsert_tweets", caught), {
+      failureClass: `http_${status}`,
+      retryable: false,
+    });
+  }
+});
+
+test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, strict SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
   const info = await stat(scriptPath);
@@ -828,13 +925,14 @@ test("scheduled-sync.sh contract: kernel lockf, bounded curl deadline, SYNC_RESU
   assert.doesNotMatch(content, /hc-ping\.com/);
   assert.doesNotMatch(content, /eyJ[A-Za-z0-9_-]{10,}/);
   assert.match(content, /^umask 077/m);
+  assert.match(content, /^typeset -F SECONDS/m);
   assert.match(content, /\$HOME\/\.config\/agent-infra\/tweet-vault-hc\.env/);
   assert.match(content, /lockf -s -t 0 9/);
   assert.doesNotMatch(content, /rm -rf.*LOCK/);
-  assert.match(content, /deadline=\$\(\( start_s \+ max_wait \)\)/);
-  assert.match(content, /curl_timeout=\$\(\( remaining < 3 \? remaining : 3 \)\)/);
-  assert.match(content, /_extract_sync_result/);
-  assert.match(content, /\^SYNC_RESULT status=failed stage=\[a-z_\]\+ class=\[a-z0-9_\]\+ retryable=true\$/);
+  assert.match(content, /LC_ALL=C printf '%\.3f'/);
+  assert.match(content, /SYNC_OK_RE=/);
+  assert.match(content, /SYNC_FAIL_RE=/);
+  assert.match(content, /SYNC_RETRYABLE_RE=/);
   assert.match(content, /_build_hc_summary/);
   assert.doesNotMatch(content, /Authenticated as/);
   assert.doesNotMatch(content, /tail -c 8192 "\$RUN_LOG"/);

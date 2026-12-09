@@ -153,6 +153,20 @@ export function isTransientNetworkError(error: unknown): boolean {
     }
   }
 
+  for (const item of chain) {
+    if (typeof item === "object" && item !== null) {
+      const maybeStatus = (item as { status?: unknown }).status;
+      if (
+        typeof maybeStatus === "number" &&
+        Number.isInteger(maybeStatus) &&
+        maybeStatus >= 100 &&
+        maybeStatus <= 599
+      ) {
+        return RETRYABLE_STATUS_CODES.has(maybeStatus);
+      }
+    }
+  }
+
   let sawRetryableHttpStatus = false;
   for (const item of chain) {
     const message = getErrorMessage(item);
@@ -261,7 +275,7 @@ function isIdempotentRequest(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
   );
   const preferTokens = (headers.get("prefer") ?? "")
-    .split(/[,;]/)
+    .split(",")
     .map((token) => token.trim().toLowerCase());
   if (
     preferTokens.includes("resolution=merge-duplicates") ||
@@ -301,6 +315,20 @@ export function classifyErrorReason(error: unknown, timedOut = false): string {
       const maybeCode = (item as { code?: unknown }).code;
       if (typeof maybeCode === "string" && TRANSIENT_ERROR_CODES.has(maybeCode)) {
         return maybeCode;
+      }
+    }
+  }
+
+  for (const item of chain) {
+    if (typeof item === "object" && item !== null) {
+      const maybeStatus = (item as { status?: unknown }).status;
+      if (
+        typeof maybeStatus === "number" &&
+        Number.isInteger(maybeStatus) &&
+        maybeStatus >= 100 &&
+        maybeStatus <= 599
+      ) {
+        return `HTTP ${maybeStatus}`;
       }
     }
   }

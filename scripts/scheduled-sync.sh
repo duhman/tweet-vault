@@ -3,6 +3,7 @@
 # Runs under launchd (net.adrianmarten.tweet-vault-sync). Logs to logs/sync.log.
 # Auth: bird CLI + Keychain/env or Safari X cookies.
 umask 077
+typeset -F SECONDS
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin"
 cd "$HOME/projects/tweet-vault" || exit 1
 mkdir -p logs
@@ -36,7 +37,11 @@ fi
 RUN_LOG=""
 ATTEMPT1_LOG=""
 ATTEMPT2_LOG=""
-NETWORK_WAIT_S=0
+typeset -i NETWORK_WAIT_S=0
+
+SYNC_OK_RE='^SYNC_RESULT status=ok tweets_added=[0-9]+ interactions=[0-9]+ links_inserted=[0-9]+ metadata_fetched=[0-9]+ metadata_failed=[0-9]+ tweets_embedded=[0-9]+ links_embedded=[0-9]+ embedding_failures=[0-9]+$'
+SYNC_FAIL_RE='^SYNC_RESULT status=failed stage=(init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings|record_sync) class=(econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|pg_statement_timeout|twitter_auth|http_[1-5][0-9][0-9]|other) retryable=(true|false)$'
+SYNC_RETRYABLE_RE='^SYNC_RESULT status=failed stage=(init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings) class=(econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])) retryable=true$'
 
 _cleanup() {
   rm -f "$RUN_LOG" "${RUN_LOG}.summary" "$ATTEMPT1_LOG" "$ATTEMPT2_LOG"
@@ -70,32 +75,40 @@ _resolve_probe_url() {
 
 _wait_for_network() {
   local probe_url="$1"
-  local max_wait=30
+  local max_wait=${2:-30}
   local start_s=$SECONDS
-  local deadline=$(( start_s + max_wait ))
+  local deadline=$(( start_s + max_wait - 0.15 ))
   while true; do
     local remaining=$(( deadline - SECONDS ))
-    if (( remaining <= 0 )); then
-      NETWORK_WAIT_S=$(( SECONDS - start_s ))
+    if (( remaining <= 0.15 )); then
+      typeset -i waited_int=$(( SECONDS - start_s ))
+      NETWORK_WAIT_S=$waited_int
       echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
       return 0
     fi
-    local curl_timeout=$(( remaining < 3 ? remaining : 3 ))
-    if curl -sS -m "$curl_timeout" -o /dev/null "$probe_url" >/dev/null 2>&1; then
-      local waited=$(( SECONDS - start_s ))
-      NETWORK_WAIT_S=$waited
-      if (( waited > 0 )); then
-        echo "  network ready after ${waited}s"
+    local curl_budget=$(( remaining - 0.08 ))
+    local curl_timeout=$(( curl_budget < 3.0 ? curl_budget : 3.0 ))
+    local curl_timeout_str
+    curl_timeout_str=$(LC_ALL=C printf '%.3f' "$curl_timeout")
+    if curl -sS -m "$curl_timeout_str" -o /dev/null "$probe_url" >/dev/null 2>&1; then
+      typeset -i waited_int=$(( SECONDS - start_s ))
+      NETWORK_WAIT_S=$waited_int
+      if (( waited_int > 0 )); then
+        echo "  network ready after ${waited_int}s"
       fi
       return 0
     fi
     remaining=$(( deadline - SECONDS ))
-    if (( remaining <= 0 )); then
-      NETWORK_WAIT_S=$(( SECONDS - start_s ))
+    if (( remaining <= 0.15 )); then
+      typeset -i waited_int=$(( SECONDS - start_s ))
+      NETWORK_WAIT_S=$waited_int
       echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
       return 0
     fi
-    sleep $(( remaining < 2 ? remaining : 2 ))
+    local sleep_val=$(( remaining < 2.0 ? remaining : 2.0 ))
+    local sleep_str
+    sleep_str=$(LC_ALL=C printf '%.3f' "$sleep_val")
+    sleep "$sleep_str"
   done
 }
 
@@ -107,7 +120,7 @@ _extract_sync_result() {
 _is_terminal_transient_failure() {
   local sync_result
   sync_result=$(_extract_sync_result "$1")
-  printf '%s\n' "$sync_result" | grep -qE '^SYNC_RESULT status=failed stage=[a-z_]+ class=[a-z0-9_]+ retryable=true$'
+  printf '%s\n' "$sync_result" | grep -qE "$SYNC_RETRYABLE_RE"
 }
 
 _build_hc_summary() {
@@ -127,12 +140,18 @@ _build_hc_summary() {
     if [[ "$network_wait_s" -gt 0 ]]; then
       printf 'network_wait_s=%s\n' "$network_wait_s"
     fi
-    if printf '%s\n' "$sync_result" | grep -qE '^SYNC_RESULT status=(ok|failed)( [a-z_]+=[a-z0-9_]+)+$'; then
-      printf '%s\n' "$sync_result"
-    elif [[ "$exit_code" -eq 0 ]]; then
-      printf 'SYNC_RESULT status=ok\n'
+    if [[ "$exit_code" -eq 0 ]]; then
+      if printf '%s\n' "$sync_result" | grep -qE "$SYNC_OK_RE"; then
+        printf '%s\n' "$sync_result"
+      else
+        printf 'SYNC_RESULT status=ok\n'
+      fi
     else
-      printf 'SYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n'
+      if printf '%s\n' "$sync_result" | grep -qE "$SYNC_FAIL_RE"; then
+        printf '%s\n' "$sync_result"
+      else
+        printf 'SYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n'
+      fi
     fi
   } | head -c 512 > "$out_file"
 }
@@ -143,7 +162,7 @@ ATTEMPT2_LOG=$(mktemp)
 FINAL_ATTEMPT_LOG="$ATTEMPT1_LOG"
 PROBE_URL=$(_resolve_probe_url)
 attempts=1
-total_wait_s=0
+typeset -i total_wait_s=0
 _hc_ping "/start"
 
 {
@@ -167,7 +186,7 @@ _hc_ping "/start"
     FINAL_ATTEMPT_LOG="$ATTEMPT2_LOG"
   fi
 
-  elapsed=$(( SECONDS - start_ts ))
+  typeset -i elapsed=$(( SECONDS - start_ts ))
   echo "=== duration=${elapsed}s ==="
   echo "=== exit=$rc ==="
 } >"$RUN_LOG" 2>&1
