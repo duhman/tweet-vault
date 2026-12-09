@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createClient } from "@supabase/supabase-js";
+import { createResilientFetch } from "./resilient-fetch.js";
 import {
   DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
   isLinkReadyForEmbedding,
@@ -89,6 +90,47 @@ function chunk<T>(items: T[], size: number): T[][] {
   return result;
 }
 
+export function withHttpStatus(error: any, status?: number): any {
+  if (
+    error != null &&
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+  ) {
+    if (typeof error === "object") {
+      if (Object.isExtensible(error)) {
+        return Object.assign(error, { httpStatus: status });
+      }
+      return Object.assign({}, error, { httpStatus: status });
+    }
+    return { message: String(error), httpStatus: status };
+  }
+  return error;
+}
+
+export function extractSupabaseError(result: {
+  error: any;
+  status?: number;
+}): any {
+  const { error, status } = result;
+  if (error != null) {
+    const normalized = withHttpStatus(error, status);
+    return typeof normalized === "object"
+      ? normalized
+      : { message: String(normalized) };
+  }
+  if (
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 599
+  ) {
+    return { message: `HTTP ${status}`, httpStatus: status };
+  }
+  return null;
+}
+
 // Writes rows in statements of at most `size` rows. A statement the database
 // cancels for running too long wrote nothing, so its rows are retried as two
 // halves, down to a single row. Any other error, and a timeout on a single
@@ -97,15 +139,17 @@ async function writeInBatches<T>(
   label: string,
   rows: T[],
   size: number,
-  write: (batch: T[]) => PromiseLike<{ error: any }>,
+  write: (batch: T[]) => PromiseLike<{ error: any; status?: number }>,
 ): Promise<void> {
   const pending = chunk(rows, size);
 
   while (pending.length > 0) {
     const batch = pending.shift() as T[];
-    const { error } = await write(batch);
-    if (!error) continue;
-    if (error.code !== STATEMENT_TIMEOUT || batch.length === 1) throw error;
+    const failure = extractSupabaseError(await write(batch));
+    if (!failure) continue;
+    if (failure.code !== STATEMENT_TIMEOUT || batch.length === 1) {
+      throw failure;
+    }
 
     const half = Math.ceil(batch.length / 2);
     console.warn(
@@ -130,6 +174,19 @@ export function getSupabaseClient(): any {
 
   supabaseClient = createClient(url, key, {
     db: { schema },
+    global: {
+      fetch: createResilientFetch({
+        label: "supabase",
+        safePostPaths: new Set(["/rest/v1/rpc/vault_stats"]),
+        allowedLogPaths: new Set([
+          "/rest/v1/tweets",
+          "/rest/v1/links",
+          "/rest/v1/tweet_interactions",
+          "/rest/v1/sync_state",
+          "/rest/v1/rpc/vault_stats",
+        ]),
+      }) as typeof fetch,
+    },
   });
 
   return supabaseClient;
@@ -142,13 +199,14 @@ async function getExistingTweetIds(
   const existing = new Set<string>();
 
   for (const idChunk of chunk(tweetIds, INTERACTION_CHUNK_SIZE)) {
-    const { data, error } = await supabase
+    const result = await supabase
       .from("tweets")
       .select("tweet_id")
       .in("tweet_id", idChunk);
 
-    if (error) throw error;
-    for (const row of data ?? []) {
+    const failure = extractSupabaseError(result);
+    if (failure) throw failure;
+    for (const row of result.data ?? []) {
       if (row.tweet_id) existing.add(row.tweet_id);
     }
   }
@@ -228,12 +286,14 @@ export async function insertMissingLinks(
 
   for (const linkChunk of chunk(normalizedLinks, LINK_CHUNK_SIZE)) {
     const tweetIds = [...new Set(linkChunk.map((link) => link.tweet_id))];
-    const { data: existingRows, error: existingError } = await supabase
+    const linksResult = await supabase
       .from("links")
       .select("tweet_id,url,expanded_url")
       .in("tweet_id", tweetIds);
 
+    const existingError = extractSupabaseError(linksResult);
     if (existingError) throw existingError;
+    const existingRows = linksResult.data;
 
     // A link is stored when a stored row of the tweet has its url or its
     // target (expanded_url when present, else url). A tweet read with entity
@@ -304,12 +364,14 @@ async function writeTweetInteractions(
 
   for (const interactionChunk of chunk(filtered, INTERACTION_CHUNK_SIZE)) {
     const ids = [...new Set(interactionChunk.map((i) => i.tweet_id))];
-    const { data: existingRows, error: existingError } = await supabase
+    const interactionsResult = await supabase
       .from("tweet_interactions")
       .select("tweet_id,interaction_type")
       .in("tweet_id", ids);
 
+    const existingError = extractSupabaseError(interactionsResult);
     if (existingError) throw existingError;
+    const existingRows = interactionsResult.data;
 
     const existingKeys = new Set<string>(
       (existingRows ?? []).map(
@@ -371,19 +433,21 @@ export async function insertMissingTweetInteractions(
 export async function recordSync(state: SyncStateInput): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase.from("sync_state").insert({
-    last_sync_at: state.last_sync_at,
-    tweets_added: state.tweets_added,
-    links_processed: state.links_processed,
-    embeddings_generated: state.embeddings_generated,
-    sync_type: state.sync_type,
-    error_message: state.error_message ?? null,
-    metadata: state.metadata ?? null,
-  });
+  const failure = extractSupabaseError(
+    await supabase.from("sync_state").insert({
+      last_sync_at: state.last_sync_at,
+      tweets_added: state.tweets_added,
+      links_processed: state.links_processed,
+      embeddings_generated: state.embeddings_generated,
+      sync_type: state.sync_type,
+      error_message: state.error_message ?? null,
+      metadata: state.metadata ?? null,
+    }),
+  );
 
-  if (error) {
-    console.error("Failed to record sync:", error);
-    throw error;
+  if (failure) {
+    console.error("Failed to record sync:", failure);
+    throw failure;
   }
 }
 
@@ -391,11 +455,68 @@ function rowsToTopList(rows: Array<{ value: string | null }>): string[] {
   return rows.filter((row) => row.value).map((row) => row.value as string);
 }
 
-export async function getStats(): Promise<TweetVaultStats> {
-  const supabase = getSupabaseClient();
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
-  const { data: rpcStats, error: rpcError } = await supabase.rpc("vault_stats");
-  if (!rpcError && rpcStats) {
+function matchesMissingVaultStatsSignature(
+  msg: string,
+  schema: string,
+): boolean {
+  const trimmed = msg.trim();
+  const escapedSchema = escapeRegExp(schema);
+  const qualified = `"?${escapedSchema}"?\\."?vault_stats"?`;
+  const postgrestRe = new RegExp(
+    `^Could not find the function ${qualified}(?:\\(\\)| without parameters)? in the schema cache\\b`,
+  );
+  const postgresRe = new RegExp(
+    `^function ${qualified}\\(\\) does not exist\\b`,
+  );
+  return postgrestRe.test(trimmed) || postgresRe.test(trimmed);
+}
+
+function isMissingVaultStatsRpcError(error: any, schema: string): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const code =
+    typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
+  const msg =
+    typeof error.message === "string" ? error.message.trim() : "";
+  if (!matchesMissingVaultStatsSignature(msg, schema)) {
+    return false;
+  }
+  if (code === "PGRST202" || code === "42883") {
+    return true;
+  }
+  if (code.length > 0) {
+    return false;
+  }
+  const rawStatus =
+    typeof error.httpStatus === "number"
+      ? error.httpStatus
+      : typeof error.status === "number"
+        ? error.status
+        : undefined;
+  return rawStatus === 404;
+}
+
+export async function getStats(client?: any): Promise<TweetVaultStats> {
+  const supabase = client ?? getSupabaseClient();
+  const schema =
+    (typeof supabase?.rest?.schemaName === "string" &&
+      supabase.rest.schemaName) ||
+    process.env.SUPABASE_SCHEMA ||
+    "tweet_vault";
+
+  const rpcResult = await supabase.rpc("vault_stats");
+  const rpcError = extractSupabaseError(rpcResult);
+  if (rpcError) {
+    if (!isMissingVaultStatsRpcError(rpcError, schema)) {
+      throw rpcError;
+    }
+  } else if (rpcResult.data) {
+    const rpcStats = rpcResult.data;
     const topAuthors = Array.isArray(rpcStats.top_authors)
       ? rpcStats.top_authors
           .map((row: { author_username?: string }) => row.author_username)
@@ -422,30 +543,44 @@ export async function getStats(): Promise<TweetVaultStats> {
   }
 
   // Fallback for pre-migration environments.
-  const { count: totalTweets } = await supabase
+  const totalTweetsResult = await supabase
     .from("tweets")
     .select("*", { count: "exact", head: true });
+  const totalTweetsError = extractSupabaseError(totalTweetsResult);
+  if (totalTweetsError) throw totalTweetsError;
 
-  const { count: totalLinks } = await supabase
+  const totalLinksResult = await supabase
     .from("links")
     .select("*", { count: "exact", head: true });
+  const totalLinksError = extractSupabaseError(totalLinksResult);
+  if (totalLinksError) throw totalLinksError;
 
-  const { count: tweetsWithEmbeddings } = await supabase
+  const tweetsWithEmbeddingsResult = await supabase
     .from("tweets")
     .select("*", { count: "exact", head: true })
     .not("embedding", "is", null);
+  const tweetsWithEmbeddingsError = extractSupabaseError(
+    tweetsWithEmbeddingsResult,
+  );
+  if (tweetsWithEmbeddingsError) throw tweetsWithEmbeddingsError;
 
-  const { count: linksWithEmbeddings } = await supabase
+  const linksWithEmbeddingsResult = await supabase
     .from("links")
     .select("*", { count: "exact", head: true })
     .not("embedding", "is", null);
+  const linksWithEmbeddingsError = extractSupabaseError(
+    linksWithEmbeddingsResult,
+  );
+  if (linksWithEmbeddingsError) throw linksWithEmbeddingsError;
 
-  const { data: authorData } = await supabase
+  const authorDataResult = await supabase
     .from("tweets")
     .select("author_username");
+  const authorDataError = extractSupabaseError(authorDataResult);
+  if (authorDataError) throw authorDataError;
 
   const authorCounts: Record<string, number> = {};
-  (authorData ?? []).forEach((t: any) => {
+  (authorDataResult.data ?? []).forEach((t: any) => {
     if (t.author_username) {
       authorCounts[t.author_username] = (authorCounts[t.author_username] || 0) + 1;
     }
@@ -455,31 +590,35 @@ export async function getStats(): Promise<TweetVaultStats> {
     .slice(0, 10)
     .map(([author]) => author);
 
-  const { data: domainData } = await supabase
+  const domainDataResult = await supabase
     .from("links")
     .select("domain")
     .not("domain", "is", null);
+  const domainDataError = extractSupabaseError(domainDataResult);
+  if (domainDataError) throw domainDataError;
 
   const topDomains = rowsToTopList(
-    (domainData ?? []).map((item: { domain: string | null }) => ({
+    (domainDataResult.data ?? []).map((item: { domain: string | null }) => ({
       value: item.domain,
     })),
   ).slice(0, 10);
 
-  const { data: syncData } = await supabase
+  const syncDataResult = await supabase
     .from("sync_state")
     .select("last_sync_at")
     .order("last_sync_at", { ascending: false })
     .limit(1);
+  const syncDataError = extractSupabaseError(syncDataResult);
+  if (syncDataError) throw syncDataError;
 
   return {
-    total_tweets: totalTweets ?? 0,
-    total_links: totalLinks ?? 0,
-    tweets_with_embeddings: tweetsWithEmbeddings ?? 0,
-    links_with_embeddings: linksWithEmbeddings ?? 0,
+    total_tweets: totalTweetsResult.count ?? 0,
+    total_links: totalLinksResult.count ?? 0,
+    tweets_with_embeddings: tweetsWithEmbeddingsResult.count ?? 0,
+    links_with_embeddings: linksWithEmbeddingsResult.count ?? 0,
     top_authors: topAuthors,
     top_domains: topDomains,
-    last_sync: syncData?.[0]?.last_sync_at ?? null,
+    last_sync: syncDataResult.data?.[0]?.last_sync_at ?? null,
   };
 }
 
@@ -496,10 +635,11 @@ export async function getTweetsWithoutEmbeddings(
     .range(options.offset ?? 0, (options.offset ?? 0) + limit - 1);
   if (!options.includeExisting) query = query.is("embedding", null);
 
-  const { data, error } = await query;
+  const result = await query;
 
-  if (error) throw error;
-  return (data ?? []).map((row: any) => ({
+  const failure = extractSupabaseError(result);
+  if (failure) throw failure;
+  return (result.data ?? []).map((row: any) => ({
     id: row.id,
     tweet_id: row.tweet_id,
     author_username: row.author_username,
@@ -535,10 +675,11 @@ export async function getLinksWithoutEmbeddings(
     query = query.not("title", "is", null).is("embedding", null);
   }
 
-  const { data, error } = await query;
+  const result = await query;
 
-  if (error) throw error;
-  return (data ?? [])
+  const failure = extractSupabaseError(result);
+  if (failure) throw failure;
+  return (result.data ?? [])
     .map((row: any) => ({
       id: row.id,
       tweet_id: row.tweet_id,
@@ -563,15 +704,17 @@ export async function updateTweetEmbedding(
 ): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase
-    .from("tweets")
-    .update({
-      embedding,
-      processed_at: new Date().toISOString(),
-    })
-    .eq("tweet_id", tweetId);
+  const failure = extractSupabaseError(
+    await supabase
+      .from("tweets")
+      .update({
+        embedding,
+        processed_at: new Date().toISOString(),
+      })
+      .eq("tweet_id", tweetId),
+  );
 
-  if (error) throw error;
+  if (failure) throw failure;
 }
 
 export async function updateLinkEmbedding(
@@ -580,12 +723,14 @@ export async function updateLinkEmbedding(
 ): Promise<void> {
   const supabase = getSupabaseClient();
 
-  const { error } = await supabase
-    .from("links")
-    .update({ embedding })
-    .eq("id", linkId);
+  const failure = extractSupabaseError(
+    await supabase
+      .from("links")
+      .update({ embedding })
+      .eq("id", linkId),
+  );
 
-  if (error) throw error;
+  if (failure) throw failure;
 }
 
 export async function getLinksWithoutMetadata(
@@ -593,17 +738,18 @@ export async function getLinksWithoutMetadata(
   retryCooldownHours = DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
 ): Promise<Link[]> {
   const supabase = getSupabaseClient();
-  const { data, error } = await supabase
+  const result = await supabase
     .from("links")
     .select("*")
     .is("title", null)
     .order("id", { ascending: true })
     .limit(Math.max(limit * 4, 200));
 
-  if (error) throw error;
+  const failure = extractSupabaseError(result);
+  if (failure) throw failure;
 
   return selectLinksForMetadataProcessing(
-    (data ?? []).map((row: any) => ({
+    (result.data ?? []).map((row: any) => ({
       id: row.id,
       tweet_id: row.tweet_id,
       url: row.url,
@@ -646,10 +792,12 @@ export async function updateLinkMetadata(
     updates.fetch_error = metadata.fetch_error ?? null;
   }
 
-  const { error } = await supabase
-    .from("links")
-    .update(updates)
-    .eq("id", linkId);
+  const failure = extractSupabaseError(
+    await supabase
+      .from("links")
+      .update(updates)
+      .eq("id", linkId),
+  );
 
-  if (error) throw error;
+  if (failure) throw failure;
 }
