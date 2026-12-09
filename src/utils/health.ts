@@ -4,6 +4,7 @@ import {
   getEmbeddingProviderMetadata,
 } from "../../shared/processing.js";
 import { getStats, getSupabaseClient } from "./supabase.js";
+import { createResilientFetch } from "./resilient-fetch.js";
 
 export interface VaultHealthSync {
   last_sync_at: string;
@@ -58,7 +59,14 @@ function getPublicSupabaseClient(): any {
   return createClient(
     getRequiredEnv("SUPABASE_URL"),
     getRequiredEnv("SUPABASE_SERVICE_ROLE_KEY"),
-    { db: { schema: "public" } },
+    {
+      db: { schema: "public" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase-public",
+        }) as typeof fetch,
+      },
+    },
   );
 }
 

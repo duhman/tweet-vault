@@ -27,6 +27,12 @@ import {
   type InteractionType,
 } from "../src/utils/supabase.js";
 import { getEmbeddingProviderMetadata } from "../shared/processing.js";
+import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  RETRYABLE_STATUS_CODES,
+  isTransientNetworkError,
+  withTransientRetry,
+} from "../src/utils/resilient-fetch.js";
 import { fileURLToPath } from "url";
 
 // override: true ensures project .env wins over stale shell exports
@@ -138,12 +144,16 @@ async function getClient(): Promise<TwitterClient> {
   if (authToken && ct0) {
     return new TwitterClient({
       cookies: { authToken, ct0 },
+      timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
     });
   }
 
   console.log("  Extracting cookies from Safari...");
   const { cookies } = await resolveCredentials({ cookieSource: "safari" });
-  return new TwitterClient({ cookies });
+  return new TwitterClient({
+    cookies,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+  });
 }
 
 type CurrentUserResult = {
@@ -167,7 +177,13 @@ async function userIdFromSession(client: TwitterClient): Promise<string | null> 
   const response = await c.fetchWithTimeout("https://x.com/home", {
     headers: { cookie: c.cookieHeader, "user-agent": c.userAgent },
   });
-  return userIdFromSetCookie(response.headers.getSetCookie?.() ?? []);
+  if (RETRYABLE_STATUS_CODES.has(response.status)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`HTTP ${response.status} from x.com/home`);
+  }
+  const userId = userIdFromSetCookie(response.headers.getSetCookie?.() ?? []);
+  await response.body?.cancel().catch(() => undefined);
+  return userId;
 }
 
 // From 2026-11-17 every account endpoint the bird library's getCurrentUser
@@ -254,8 +270,20 @@ export async function main() {
   try {
     client = await getClient();
     const sessionClient = client;
-    const user = await resolveCurrentUser(client as any, () =>
-      userIdFromSession(sessionClient),
+    const user = await withTransientRetry(
+      async () => {
+        const resolved = await resolveCurrentUser(client as any, () =>
+          userIdFromSession(sessionClient),
+        );
+        if (!resolved.success && resolved.error) {
+          const err = new Error(resolved.error);
+          if (isTransientNetworkError(err)) {
+            throw err;
+          }
+        }
+        return resolved;
+      },
+      { label: "twitter-auth" },
     );
     if (!user.success || !user.user) {
       throw new Error("Could not authenticate with Twitter");
@@ -278,14 +306,20 @@ export async function main() {
 
   console.log("Step 1/5: Fetching timelines from Twitter...");
   if (includeBookmarks) {
-    const bookmarkResult = await fetchTimeline(client, "bookmark", options);
+    const bookmarkResult = await withTransientRetry(
+      () => fetchTimeline(client, "bookmark", options),
+      { label: "twitter-bookmarks" },
+    );
     timelineResults.push(bookmarkResult);
     console.log(
       `  ✅ Bookmarks fetched: ${bookmarkResult.tweets.length}${bookmarkResult.nextCursor ? " (next cursor available)" : ""}`,
     );
   }
   if (includeLikes) {
-    const likesResult = await fetchTimeline(client, "like", options);
+    const likesResult = await withTransientRetry(
+      () => fetchTimeline(client, "like", options),
+      { label: "twitter-likes" },
+    );
     timelineResults.push(likesResult);
     console.log(
       `  ✅ Likes fetched: ${likesResult.tweets.length}${likesResult.nextCursor ? " (next cursor available)" : ""}`,

@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createClient } from "@supabase/supabase-js";
+import { createResilientFetch } from "./resilient-fetch.js";
 import {
   DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
   isLinkReadyForEmbedding,
@@ -130,6 +131,9 @@ export function getSupabaseClient(): any {
 
   supabaseClient = createClient(url, key, {
     db: { schema },
+    global: {
+      fetch: createResilientFetch({ label: "supabase" }) as typeof fetch,
+    },
   });
 
   return supabaseClient;
