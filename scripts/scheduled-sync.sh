@@ -58,9 +58,14 @@ if command -v lockf >/dev/null 2>&1; then
   fi
 elif command -v flock >/dev/null 2>&1; then
   exec 9>>"$LOCK_FILE" || _fail_init "lock_open"
-  if ! flock -n 9; then
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log 2>/dev/null || true
-    exit 0
+  flock -n -E 75 9
+  lock_rc=$?
+  if [[ $lock_rc -ne 0 ]]; then
+    if [[ $lock_rc -eq 75 ]]; then
+      echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log 2>/dev/null || true
+      exit 0
+    fi
+    _fail_init "flock_${lock_rc}"
   fi
 fi
 

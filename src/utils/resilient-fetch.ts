@@ -534,6 +534,66 @@ function wrapResponseWithBodyLifecycle(
   });
 }
 
+async function readResponseBodyWithSignal(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalLength = 0;
+
+  try {
+    while (true) {
+      if (signal.aborted) {
+        const reason = abortErrorFromSignal(signal);
+        void reader.cancel(reason).catch(() => undefined);
+        throw reason;
+      }
+
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(abortErrorFromSignal(signal));
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+      const readPromise = reader.read();
+      readPromise.catch(() => undefined);
+
+      let result: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        result = await Promise.race([readPromise, abortPromise]);
+      } catch (error) {
+        void reader.cancel(error).catch(() => undefined);
+        throw error;
+      } finally {
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+
+      if (result.done) {
+        break;
+      }
+      chunks.push(result.value);
+      totalLength += result.value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock was already released by cancellation or stream completion.
+    }
+  }
+
+  const merged = new Uint8Array(new ArrayBuffer(totalLength));
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 export function createResilientFetch(
   options: ResilientFetchOptions = {},
 ): FetchLike {
@@ -665,6 +725,44 @@ export function createResilientFetch(
       ) {
         cleanup();
         return response;
+      }
+
+      if (attempt < maxAttempts) {
+        let buffered: Uint8Array<ArrayBuffer>;
+        try {
+          buffered = await readResponseBodyWithSignal(
+            response.body,
+            controller.signal,
+          );
+        } catch (error) {
+          cleanup();
+
+          if (callerSignal?.aborted) {
+            throw error;
+          }
+
+          const shouldRetry = timedOut || isTransientNetworkError(error);
+          if (!shouldRetry) {
+            throw error;
+          }
+
+          const delayMs = baseDelayMs * 2 ** (attempt - 1);
+          logger(
+            `  ⚠️  ${label}: ${method} ${safeTarget} failed (${classifyErrorReason(error, timedOut)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
+          );
+          await sleepWithAbort(delayMs, callerSignal, customSleep);
+          continue;
+        }
+
+        cleanup();
+        const bufferedHeaders = new Headers(response.headers);
+        bufferedHeaders.delete("content-encoding");
+        bufferedHeaders.delete("content-length");
+        return new Response(buffered, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: bufferedHeaders,
+        });
       }
 
       (timeoutId as { unref?: () => void } | undefined)?.unref?.();

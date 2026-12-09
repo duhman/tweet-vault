@@ -131,6 +131,45 @@ async function tryKeychain(): Promise<{ authToken: string; ct0: string } | null>
   return null;
 }
 
+function extractTimelinePageKey(
+  input: string | URL | Request,
+): string | undefined {
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const op = segments[segments.length - 1];
+  if (
+    op !== "Bookmarks" &&
+    op !== "Likes" &&
+    op !== "BookmarkFolderTimeline"
+  ) {
+    return undefined;
+  }
+  const rawVars = parsed.searchParams.get("variables");
+  let cursor = "";
+  if (rawVars) {
+    try {
+      const vars = JSON.parse(rawVars) as { cursor?: unknown };
+      if (typeof vars?.cursor === "string") {
+        cursor = vars.cursor;
+      }
+    } catch {
+      cursor = "";
+    }
+  }
+  return `${op}:${cursor}`;
+}
+
 export function attachBodySafeFetchTimeout<T extends object>(
   client: T,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -148,9 +187,13 @@ export function attachBodySafeFetchTimeout<T extends object>(
   };
 
   type OperationContext = {
+    controller?: AbortController;
+    timerId?: ReturnType<typeof setTimeout>;
     signal?: AbortSignal;
     latchNonRetryableStatus: boolean;
     nonRetryableStatus?: number;
+    currentPageKey?: string;
+    lastPageSucceeded?: boolean;
   };
   const operationContextStorage = new AsyncLocalStorage<OperationContext>();
   const singleRequestFetch = createResilientFetch({
@@ -159,6 +202,28 @@ export function attachBodySafeFetchTimeout<T extends object>(
     maxAttempts: 1,
     baseFetch,
   });
+
+  const startOperationBudget = (opContext: OperationContext): void => {
+    if (opContext.timerId !== undefined) {
+      clearTimeout(opContext.timerId);
+      opContext.timerId = undefined;
+    }
+    if (timeoutMs > 0) {
+      const controller = new AbortController();
+      const timerId = setTimeout(() => {
+        controller.abort(
+          new DOMException("Request timed out", "TimeoutError"),
+        );
+      }, timeoutMs);
+      (timerId as { unref?: () => void }).unref?.();
+      opContext.controller = controller;
+      opContext.signal = controller.signal;
+      opContext.timerId = timerId;
+    } else {
+      opContext.controller = undefined;
+      opContext.signal = undefined;
+    }
+  };
 
   const deadlineFetch: FetchLike = async (input, init) => {
     const opContext = operationContextStorage.getStore();
@@ -189,7 +254,28 @@ export function attachBodySafeFetchTimeout<T extends object>(
         httpStatus: opContext.nonRetryableStatus,
       });
     }
+    const pageKey = opContext?.latchNonRetryableStatus
+      ? extractTimelinePageKey(input)
+      : undefined;
+    if (opContext?.latchNonRetryableStatus && pageKey !== undefined) {
+      if (opContext.currentPageKey === undefined) {
+        opContext.currentPageKey = pageKey;
+        opContext.lastPageSucceeded = false;
+      } else if (
+        pageKey !== opContext.currentPageKey &&
+        opContext.lastPageSucceeded &&
+        !opContext.signal?.aborted &&
+        opContext.nonRetryableStatus === undefined
+      ) {
+        opContext.currentPageKey = pageKey;
+        opContext.lastPageSucceeded = false;
+        startOperationBudget(opContext);
+      }
+    }
     const response = await deadlineFetch(input, init);
+    if (opContext?.latchNonRetryableStatus && pageKey !== undefined && response.ok) {
+      opContext.lastPageSucceeded = true;
+    }
     if (
       opContext?.latchNonRetryableStatus &&
       response.status >= 400 &&
@@ -258,28 +344,29 @@ export function attachBodySafeFetchTimeout<T extends object>(
         ) {
           return fn(...args);
         }
-        return operationContextStorage.run(
+        const nestedResult = await operationContextStorage.run(
           {
             signal: existingContext.signal,
             latchNonRetryableStatus,
           },
           () => fn(...args),
         );
+        if (
+          !latchNonRetryableStatus &&
+          existingContext.latchNonRetryableStatus &&
+          !existingContext.signal?.aborted &&
+          typeof nestedResult === "object" &&
+          nestedResult !== null &&
+          (nestedResult as { success?: unknown }).success === true
+        ) {
+          startOperationBudget(existingContext);
+        }
+        return nestedResult;
       }
-      const controller = timeoutMs > 0 ? new AbortController() : undefined;
       const opContext: OperationContext = {
-        signal: controller?.signal,
         latchNonRetryableStatus,
       };
-      const timerId =
-        controller && timeoutMs > 0
-          ? setTimeout(() => {
-              controller.abort(
-                new DOMException("Request timed out", "TimeoutError"),
-              );
-            }, timeoutMs)
-          : undefined;
-      (timerId as { unref?: () => void } | undefined)?.unref?.();
+      startOperationBudget(opContext);
       try {
         const result = await operationContextStorage.run(opContext, () =>
           fn(...args),
@@ -301,7 +388,10 @@ export function attachBodySafeFetchTimeout<T extends object>(
         }
         return result;
       } finally {
-        if (timerId !== undefined) clearTimeout(timerId);
+        if (opContext.timerId !== undefined) {
+          clearTimeout(opContext.timerId);
+          opContext.timerId = undefined;
+        }
       }
     };
   };

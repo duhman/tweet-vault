@@ -455,13 +455,44 @@ function rowsToTopList(rows: Array<{ value: string | null }>): string[] {
   return rows.filter((row) => row.value).map((row) => row.value as string);
 }
 
+function isMissingRpcFunctionError(error: any): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const code =
+    typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
+  if (code === "PGRST202" || code === "42883") {
+    return true;
+  }
+  const rawStatus =
+    typeof error.httpStatus === "number"
+      ? error.httpStatus
+      : typeof error.status === "number"
+        ? error.status
+        : undefined;
+  if (rawStatus === 404 && typeof error.message === "string") {
+    const msg = error.message.toLowerCase();
+    return (
+      msg.includes("could not find the function") ||
+      msg.includes("vault_stats") ||
+      msg.includes("schema cache") ||
+      msg.includes("does not exist")
+    );
+  }
+  return false;
+}
+
 export async function getStats(client?: any): Promise<TweetVaultStats> {
   const supabase = client ?? getSupabaseClient();
 
   const rpcResult = await supabase.rpc("vault_stats");
   const rpcError = extractSupabaseError(rpcResult);
-  const rpcStats = rpcResult.data;
-  if (!rpcError && rpcStats) {
+  if (rpcError) {
+    if (!isMissingRpcFunctionError(rpcError)) {
+      throw rpcError;
+    }
+  } else if (rpcResult.data) {
+    const rpcStats = rpcResult.data;
     const topAuthors = Array.isArray(rpcStats.top_authors)
       ? rpcStats.top_authors
           .map((row: { author_username?: string }) => row.author_username)

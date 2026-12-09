@@ -1365,10 +1365,17 @@ test("getStats throws rather than returning zero totals when RPC and fallback qu
                 const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
                 if (failStage === "last_fallback_query") {
                   if (url.includes("/rest/v1/rpc/vault_stats")) {
-                    return new Response(JSON.stringify({ message: "not found" }), {
-                      status: 404,
-                      headers: { "content-type": "application/json" },
-                    });
+                    return new Response(
+                      JSON.stringify({
+                        code: "PGRST202",
+                        message:
+                          "Could not find the function tweet_vault.vault_stats in the schema cache",
+                      }),
+                      {
+                        status: 404,
+                        headers: { "content-type": "application/json" },
+                      },
+                    );
                   }
                   if (!url.includes("/rest/v1/sync_state")) {
                     return new Response(JSON.stringify([]), {
@@ -1406,6 +1413,286 @@ test("getStats throws rather than returning zero totals when RPC and fallback qu
   }
 });
 
+test("getStats propagates non-missing vault_stats RPC failures even when fallback table reads would succeed", async () => {
+  const rpcFailureCases: Array<{ status: number; body: unknown }> = [
+    ...([503, 412] as const).flatMap((status) =>
+      ([null, false, 0, ""] as const).map((body) => ({ status, body })),
+    ),
+    { status: 500, body: { code: "PGRST500", message: "internal error" } },
+    { status: 404, body: { message: "not found" } },
+  ];
+
+  for (const { status, body } of rpcFailureCases) {
+    let fallbackQueried = false;
+    const sb = createClient("https://example.supabase.co", "stub-key", {
+      db: { schema: "tweet_vault" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase",
+          maxAttempts: 1,
+          sleep: async () => {},
+          logger: () => {},
+          baseFetch: async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.includes("/rest/v1/rpc/vault_stats")) {
+              return new Response(JSON.stringify(body), {
+                status,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            fallbackQueried = true;
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: {
+                "content-range": "*/0",
+                "content-type": "application/json",
+              },
+            });
+          },
+        }) as typeof fetch,
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await getStats(sb);
+    } catch (error) {
+      caught = error;
+    }
+
+    assert.ok(caught, `expected vault_stats HTTP ${status} to throw`);
+    assert.equal((caught as { httpStatus?: number }).httpStatus, status);
+    assert.equal(fallbackQueried, false);
+  }
+});
+
+test("attachBodySafeFetchTimeout gives each healthy paginated timeline page a fresh deadline", async () => {
+  const makeTimelineInstructions = (tweetId: string, nextCursor?: string) => [
+    {
+      entries: [
+        {
+          content: {
+            itemContent: {
+              tweet_results: {
+                result: {
+                  rest_id: tweetId,
+                  core: {
+                    user_results: {
+                      result: {
+                        rest_id: "u1",
+                        legacy: { screen_name: "alice", name: "Alice" },
+                      },
+                    },
+                  },
+                  legacy: { full_text: `Tweet ${tweetId}` },
+                },
+              },
+            },
+          },
+        },
+        ...(nextCursor
+          ? [{ content: { cursorType: "Bottom", value: nextCursor } }]
+          : []),
+      ],
+    },
+  ];
+
+  const waitPageDelay = async (ms: number, signal?: AbortSignal | null) => {
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        },
+        { once: true },
+      );
+    });
+  };
+
+  // getAllBookmarks: 3 pages x ~22ms = ~66ms total under a 45ms per-page timeout
+  const bookmarksClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 45,
+  });
+  attachBodySafeFetchTimeout(bookmarksClient, 45, async (input, init) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    await waitPageDelay(22, init?.signal);
+    const varsParam = new URL(rawUrl).searchParams.get("variables");
+    const cursor = varsParam ? (JSON.parse(varsParam) as { cursor?: string }).cursor : undefined;
+    const instructions =
+      !cursor
+        ? makeTimelineInstructions("b1", "cursor-2")
+        : cursor === "cursor-2"
+          ? makeTimelineInstructions("b2", "cursor-3")
+          : makeTimelineInstructions("b3");
+    return new Response(
+      JSON.stringify({
+        data: { bookmark_timeline_v2: { timeline: { instructions } } },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+
+  const allBookmarks = await bookmarksClient.getAllBookmarks();
+  assert.equal(allBookmarks.success, true);
+  assert.deepEqual(
+    allBookmarks.tweets.map((t) => t.id),
+    ["b1", "b2", "b3"],
+  );
+
+  // getAllLikes: getCurrentUser (20ms + 403 fallback) + 3 pages x 22ms under 45ms per-page budget
+  const likesClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 45,
+  });
+  attachBodySafeFetchTimeout(likesClient, 45, async (input, init) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (rawUrl.includes("x.com/i/api/account/settings.json")) {
+      return new Response("forbidden", { status: 403 });
+    }
+    if (rawUrl.includes("api.twitter.com/1.1/account/settings.json")) {
+      await waitPageDelay(20, init?.signal);
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (rawUrl.includes("/Likes")) {
+      await waitPageDelay(22, init?.signal);
+      const varsParam = new URL(rawUrl).searchParams.get("variables");
+      const cursor = varsParam ? (JSON.parse(varsParam) as { cursor?: string }).cursor : undefined;
+      const instructions =
+        !cursor
+          ? makeTimelineInstructions("l1", "cursor-2")
+          : cursor === "cursor-2"
+            ? makeTimelineInstructions("l2", "cursor-3")
+            : makeTimelineInstructions("l3");
+      return new Response(
+        JSON.stringify({
+          data: { user: { result: { timeline: { timeline: { instructions } } } } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+
+  const allLikes = await likesClient.getAllLikes();
+  assert.equal(allLikes.success, true);
+  assert.deepEqual(
+    allLikes.tweets.map((t) => t.id),
+    ["l1", "l2", "l3"],
+  );
+});
+
+test("createResilientFetch retries mid-body timeouts and stream stalls on replayable Supabase requests", async () => {
+  const openResponses: Array<{ end: () => void }> = [];
+  let attempt = 0;
+  const server = createServer((_req, res) => {
+    attempt += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    if (attempt === 1) {
+      res.write('[{"tweet_id":"1"');
+      openResponses.push(res);
+      return;
+    }
+    res.end('[{"tweet_id":"1"}]');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const serverUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const warnings: string[] = [];
+    const sb = createClient("https://example.supabase.co", "stub-key", {
+      db: { schema: "tweet_vault" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase",
+          timeoutMs: 40,
+          maxAttempts: 4,
+          baseDelayMs: 5,
+          sleep: async () => {},
+          logger: (msg) => warnings.push(msg),
+          baseFetch: (input, init) => {
+            const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            const parsed = new URL(rawUrl);
+            const target = `${serverUrl}${parsed.pathname}${parsed.search}`;
+            return fetch(target, init);
+          },
+        }) as typeof fetch,
+      },
+    });
+
+    const { data, error } = await sb.from("tweets").select("tweet_id");
+    assert.equal(error, null);
+    assert.deepEqual(data, [{ tweet_id: "1" }]);
+    assert.equal(attempt, 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /failed \(request timeout\), retrying \(2\/4\)/);
+
+    // Non-blocking mid-body stall on hanging cancel() stream also retries promptly
+    let streamCalls = 0;
+    const encoder = new TextEncoder();
+    const streamRetryFetch = createResilientFetch({
+      label: "supabase",
+      timeoutMs: 25,
+      maxAttempts: 2,
+      baseDelayMs: 1,
+      sleep: async () => {},
+      logger: () => {},
+      baseFetch: async () => {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          let sentFirstChunk = false;
+          const slowBody = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sentFirstChunk) {
+                sentFirstChunk = true;
+                controller.enqueue(encoder.encode('[{"tweet_id":"1"'));
+                return;
+              }
+              return new Promise(() => {});
+            },
+            cancel() {
+              return new Promise(() => {});
+            },
+          });
+          return new Response(slowBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response('[{"tweet_id":"1"}]', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const startedAt = Date.now();
+    const streamRes = await streamRetryFetch("https://example.supabase.co/rest/v1/tweets");
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(streamRes.status, 200);
+    assert.equal(await streamRes.text(), '[{"tweet_id":"1"}]');
+    assert.equal(streamCalls, 2);
+    assert.ok(elapsedMs < 150, `expected body-stall retry to settle promptly, took ${elapsedMs}ms`);
+  } finally {
+    for (const res of openResponses) {
+      res.end();
+    }
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
@@ -1419,6 +1706,8 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.match(content, /^typeset -F SECONDS/m);
   assert.match(content, /\$HOME\/\.config\/agent-infra\/tweet-vault-hc\.env/);
   assert.match(content, /lockf -s -t 0 9/);
+  assert.match(content, /flock -n -E 75 9/);
+  assert.match(content, /_fail_init "flock_\$\{lock_rc\}"/);
   assert.doesNotMatch(content, /rm -rf.*LOCK/);
   assert.match(content, /LC_ALL=C printf '%\.3f'/);
   assert.match(content, /SYNC_OK_RE=/);
@@ -1533,6 +1822,89 @@ exit 99
       assert.deepEqual(leftover, []);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
+    }
+  }
+
+  // Verify Linux flock distinguishes non-75 errors from contention (75) when lockf is not present
+  const hasLockf = spawnSync("which", ["lockf"], { encoding: "utf8" }).status === 0;
+  if (!hasLockf) {
+    for (const [flockExit, expectedExit, expectFailPing] of [
+      [75, 0, false],
+      [66, 1, true],
+    ] as const) {
+      const sandbox = await mkdtemp(join(tmpdir(), "tv-sched-flock-"));
+      try {
+        const fakeHome = join(sandbox, "home");
+        const fakeBin = join(fakeHome, ".local", "bin");
+        const hcDir = join(fakeHome, ".config", "agent-infra");
+        const repoDir = join(fakeHome, "projects", "tweet-vault");
+        const curlLog = join(sandbox, "curl.log");
+        const bunCalls = join(sandbox, "bun.calls");
+
+        await mkdir(fakeBin, { recursive: true });
+        await mkdir(hcDir, { recursive: true });
+        await mkdir(join(repoDir, "logs"), { recursive: true });
+
+        await writeFile(
+          join(hcDir, "tweet-vault-hc.env"),
+          'HC_PING_TWEET_VAULT_SYNC="https://hc.example.invalid/ping-id"\n',
+          "utf8",
+        );
+
+        const flockStub = join(fakeBin, "flock");
+        await writeFile(
+          flockStub,
+          `#!/bin/sh
+exit ${flockExit}
+`,
+          "utf8",
+        );
+        await chmod(flockStub, 0o755);
+
+        const curlStub = join(fakeBin, "curl");
+        await writeFile(
+          curlStub,
+          `#!/bin/sh
+{
+  printf 'ARGS:%s\\n' "$*"
+  cat
+  printf '\\n---\\n'
+} >> "${curlLog}"
+exit 0
+`,
+          "utf8",
+        );
+        await chmod(curlStub, 0o755);
+
+        const bunStub = join(fakeBin, "bun");
+        await writeFile(
+          bunStub,
+          `#!/bin/sh
+echo called >> "${bunCalls}"
+exit 99
+`,
+          "utf8",
+        );
+        await chmod(bunStub, 0o755);
+
+        const res = spawnSync("zsh", [scriptPath], {
+          env: { ...process.env, HOME: fakeHome },
+          encoding: "utf8",
+        });
+
+        assert.equal(res.status, expectedExit);
+        await assert.rejects(() => access(bunCalls, constants.F_OK));
+        if (expectFailPing) {
+          const curlRecorded = await readFile(curlLog, "utf8");
+          assert.doesNotMatch(curlRecorded, /\/start/);
+          assert.match(curlRecorded, /https:\/\/hc\.example\.invalid\/ping-id\/fail/);
+          assert.match(curlRecorded, /SYNC_RESULT status=failed stage=init class=other retryable=false/);
+        } else {
+          await assert.rejects(() => access(curlLog, constants.F_OK));
+        }
+      } finally {
+        await rm(sandbox, { recursive: true, force: true });
+      }
     }
   }
 });
