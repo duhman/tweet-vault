@@ -455,21 +455,38 @@ function rowsToTopList(rows: Array<{ value: string | null }>): string[] {
   return rows.filter((row) => row.value).map((row) => row.value as string);
 }
 
-function isMissingVaultStatsRpcError(error: any): boolean {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesMissingVaultStatsSignature(
+  msg: string,
+  schema: string,
+): boolean {
+  const escapedSchema = escapeRegExp(schema.toLowerCase());
+  const qualified = `"?${escapedSchema}"?\\."?vault_stats"?`;
+  const postgrestRe = new RegExp(
+    `^could not find the function ${qualified}(?:\\(\\)| without parameters)? in the schema cache\\b`,
+  );
+  const postgresRe = new RegExp(
+    `^function ${qualified}\\(\\) does not exist\\b`,
+  );
+  return postgrestRe.test(msg) || postgresRe.test(msg);
+}
+
+function isMissingVaultStatsRpcError(error: any, schema: string): boolean {
   if (!error || typeof error !== "object") {
     return false;
   }
   const code =
     typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
   const msg =
-    typeof error.message === "string" ? error.message.toLowerCase() : "";
-  const namesVaultStats = /\bvault_stats\b/.test(msg);
-
-  if (code === "PGRST202") {
-    return msg.length === 0 || namesVaultStats;
+    typeof error.message === "string" ? error.message.trim().toLowerCase() : "";
+  if (!matchesMissingVaultStatsSignature(msg, schema)) {
+    return false;
   }
-  if (code === "42883") {
-    return namesVaultStats;
+  if (code === "PGRST202" || code === "42883") {
+    return true;
   }
   if (code.length > 0) {
     return false;
@@ -480,21 +497,21 @@ function isMissingVaultStatsRpcError(error: any): boolean {
       : typeof error.status === "number"
         ? error.status
         : undefined;
-  return (
-    rawStatus === 404 &&
-    namesVaultStats &&
-    (msg.includes("could not find the function") ||
-      (msg.includes("function") && msg.includes("does not exist")))
-  );
+  return rawStatus === 404;
 }
 
 export async function getStats(client?: any): Promise<TweetVaultStats> {
   const supabase = client ?? getSupabaseClient();
+  const schema =
+    (typeof supabase?.rest?.schemaName === "string" &&
+      supabase.rest.schemaName) ||
+    process.env.SUPABASE_SCHEMA ||
+    "tweet_vault";
 
   const rpcResult = await supabase.rpc("vault_stats");
   const rpcError = extractSupabaseError(rpcResult);
   if (rpcError) {
-    if (!isMissingVaultStatsRpcError(rpcError)) {
+    if (!isMissingVaultStatsRpcError(rpcError, schema)) {
       throw rpcError;
     }
   } else if (rpcResult.data) {

@@ -36,6 +36,7 @@ import {
   attachBodySafeFetchTimeout,
   classifySyncFailure,
   fetchTimeline,
+  resolveCurrentUser,
 } from "../scripts/sync-from-bird.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1442,6 +1443,43 @@ test("getStats propagates non-missing vault_stats RPC failures even when fallbac
         message: 'relation "vault_stats" does not exist',
       },
     },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function missing_helper(tweet_vault.vault_stats) does not exist",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function public.vault_stats(integer) does not exist",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function public.vault_stats() does not exist",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "PGRST202",
+        message:
+          "Could not find the function tweet_vault.vault_stats(integer) in the schema cache",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "PGRST202",
+        message:
+          "Could not find the function public.vault_stats without parameters in the schema cache",
+      },
+    },
   ];
 
   for (const { status, body } of rpcFailureCases) {
@@ -1487,42 +1525,51 @@ test("getStats propagates non-missing vault_stats RPC failures even when fallbac
     assert.equal(fallbackQueried, false);
   }
 
-  // Genuine missing vault_stats 42883 triggers fallback reads cleanly
-  let fallbackUsedOnMissingVaultStats = false;
-  const fallbackSb = createClient("https://example.supabase.co", "stub-key", {
-    db: { schema: "tweet_vault" },
-    global: {
-      fetch: createResilientFetch({
-        label: "supabase",
-        maxAttempts: 1,
-        sleep: async () => {},
-        logger: () => {},
-        baseFetch: async (input) => {
-          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-          if (url.includes("/rest/v1/rpc/vault_stats")) {
-            return new Response(
-              JSON.stringify({
-                code: "42883",
-                message: "function tweet_vault.vault_stats() does not exist",
-              }),
-              { status: 404, headers: { "content-type": "application/json" } },
-            );
-          }
-          fallbackUsedOnMissingVaultStats = true;
-          return new Response(JSON.stringify([]), {
-            status: 200,
-            headers: {
-              "content-range": "*/0",
-              "content-type": "application/json",
-            },
-          });
-        },
-      }) as typeof fetch,
+  // Genuine missing vault_stats 42883 and PGRST202 without-parameters trigger fallback reads cleanly
+  for (const rpcMissingBody of [
+    {
+      code: "42883",
+      message: "function tweet_vault.vault_stats() does not exist",
     },
-  });
-  const fallbackStats = await getStats(fallbackSb);
-  assert.equal(fallbackUsedOnMissingVaultStats, true);
-  assert.equal(fallbackStats.total_tweets, 0);
+    {
+      code: "PGRST202",
+      message:
+        "Could not find the function tweet_vault.vault_stats without parameters in the schema cache",
+    },
+  ] as const) {
+    let fallbackUsedOnMissingVaultStats = false;
+    const fallbackSb = createClient("https://example.supabase.co", "stub-key", {
+      db: { schema: "tweet_vault" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase",
+          maxAttempts: 1,
+          sleep: async () => {},
+          logger: () => {},
+          baseFetch: async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.includes("/rest/v1/rpc/vault_stats")) {
+              return new Response(JSON.stringify(rpcMissingBody), {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            fallbackUsedOnMissingVaultStats = true;
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: {
+                "content-range": "*/0",
+                "content-type": "application/json",
+              },
+            });
+          },
+        }) as typeof fetch,
+      },
+    });
+    const fallbackStats = await getStats(fallbackSb);
+    assert.equal(fallbackUsedOnMissingVaultStats, true);
+    assert.equal(fallbackStats.total_tweets, 0);
+  }
 });
 
 test("attachBodySafeFetchTimeout gives each healthy paginated timeline page a fresh deadline", async () => {
@@ -1870,6 +1917,249 @@ test("withTransientRetry honors Retry-After delays propagated through fetchTimel
   }
 });
 
+test("createResilientFetch preserves wire HTTP 404 with null, empty, or [] bodies for PostgREST writers and stats", async () => {
+  for (const responseFactory of [
+    () => new Response(null, { status: 404 }),
+    () => new Response("", { status: 404, headers: { "content-type": "text/plain" } }),
+    () => new Response("[]", { status: 404, headers: { "content-type": "application/json" } }),
+  ]) {
+    let fallbackQueried = false;
+    const sb = createClient("https://example.supabase.co", "stub-key", {
+      db: { schema: "tweet_vault" },
+      global: {
+        fetch: createResilientFetch({
+          label: "supabase",
+          maxAttempts: 1,
+          sleep: async () => {},
+          logger: () => {},
+          baseFetch: async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            const method = (init?.method ?? "GET").toUpperCase();
+            if (method === "GET" && url.includes("select=tweet_id")) {
+              return new Response("[]", {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (url.includes("/rest/v1/rpc/vault_stats") || url.includes("/rest/v1/tweets")) {
+              if (!url.includes("/rest/v1/rpc/vault_stats") && method === "GET") {
+                fallbackQueried = true;
+              }
+              return responseFactory();
+            }
+            fallbackQueried = true;
+            return new Response("[]", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }) as typeof fetch,
+      },
+    });
+
+    let upsertErr: unknown;
+    try {
+      await upsertTweets(
+        [{ tweet_id: "1", author_username: "alice", content: "hello" }],
+        sb as any,
+      );
+    } catch (error) {
+      upsertErr = error;
+    }
+    assert.ok(upsertErr, "expected wire HTTP 404 upsert to throw");
+    assert.equal((upsertErr as { httpStatus?: number }).httpStatus, 404);
+    assert.deepEqual(classifySyncFailure("upsert_tweets", upsertErr), {
+      failureClass: "http_404",
+      retryable: false,
+    });
+
+    let statsErr: unknown;
+    try {
+      await getStats(sb);
+    } catch (error) {
+      statsErr = error;
+    }
+    assert.ok(statsErr, "expected wire HTTP 404 getStats to throw");
+    assert.equal((statsErr as { httpStatus?: number }).httpStatus, 404);
+    assert.equal(fallbackQueried, false);
+  }
+});
+
+test("Bird halts same-operation fallback on 404->429, preserves auth 429->404 status/delay, and never retries stalled 500", async () => {
+  // 1. Bookmark QID #1 404 -> QID #2 429 (Retry-After: 2) must stop discovery/fallback, wait 2000ms, then recover
+  let bookmarkCalls = 0;
+  let discoveryCalls = 0;
+  const bookmarkDelays: number[] = [];
+  const savedNodeEnv = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+  try {
+    const bookmarkClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    attachBodySafeFetchTimeout(bookmarkClient, 100, async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/Bookmarks")) {
+        discoveryCalls += 1;
+        return new Response("unexpected discovery", { status: 500 });
+      }
+      bookmarkCalls += 1;
+      if (bookmarkCalls === 1) {
+        return new Response("not found", { status: 404 });
+      }
+      if (bookmarkCalls === 2) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "2" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: { bookmark_timeline_v2: { timeline: { instructions: [] } } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const recovered = await withTransientRetry(
+      () => fetchTimeline(bookmarkClient, "bookmark", { count: 1, fetchAll: false }),
+      {
+        label: "twitter-bookmarks",
+        maxAttempts: 4,
+        baseDelayMs: 1_000,
+        sleep: async (ms) => {
+          bookmarkDelays.push(ms);
+        },
+        logger: () => {},
+      },
+    );
+    assert.equal(discoveryCalls, 0);
+    assert.equal(bookmarkCalls, 3);
+    assert.deepEqual(bookmarkDelays, [2_000]);
+    assert.deepEqual(recovered.tweets, []);
+  } finally {
+    if (savedNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = savedNodeEnv;
+    }
+  }
+
+  // 2. Auth endpoint #1 429 (Retry-After: 2) followed by 404s preserves httpStatus 429 + retryAfterMs across resolveCurrentUser
+  let authAttempt = 0;
+  const authDelays: number[] = [];
+  const authClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(authClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      authAttempt += 1;
+      if (authAttempt === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "2" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const resolvedUser = await withTransientRetry(
+    async () => {
+      const resolved = await resolveCurrentUser(authClient as any, async () => null);
+      if (!resolved.success && resolved.error) {
+        const err = new Error(resolved.error);
+        const rawHttpStatus = (resolved as { httpStatus?: unknown }).httpStatus;
+        if (typeof rawHttpStatus === "number" && Number.isInteger(rawHttpStatus)) {
+          (err as { httpStatus?: number }).httpStatus = rawHttpStatus;
+        }
+        const rawRetryAfter = (resolved as { retryAfterMs?: unknown }).retryAfterMs;
+        if (typeof rawRetryAfter === "number" && Number.isFinite(rawRetryAfter)) {
+          (err as { retryAfterMs?: number }).retryAfterMs = rawRetryAfter;
+        }
+        if (isTransientNetworkError(err)) {
+          throw err;
+        }
+      }
+      return resolved;
+    },
+    {
+      label: "twitter-auth",
+      maxAttempts: 4,
+      baseDelayMs: 1_000,
+      sleep: async (ms) => {
+        authDelays.push(ms);
+      },
+      logger: () => {},
+    },
+  );
+  assert.equal(authAttempt, 2);
+  assert.deepEqual(authDelays, [2_000]);
+  assert.equal(resolvedUser.success, true);
+  assert.equal(resolvedUser.user?.username, "alice");
+
+  // 3. Stalled Bird HTTP 500 body must latch status 500 at headers and never retry
+  const openResponses: Array<{ end: () => void }> = [];
+  let stalled500Calls = 0;
+  const server = createServer((_req, res) => {
+    stalled500Calls += 1;
+    res.writeHead(500, { "content-type": "text/plain" });
+    res.write("partial-error");
+    openResponses.push(res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const serverUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const stalledClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 45,
+    });
+    attachBodySafeFetchTimeout(stalledClient, 45, (input, init) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const parsed = new URL(rawUrl);
+      return fetch(`${serverUrl}${parsed.pathname}${parsed.search}`, init);
+    });
+
+    let caught500: unknown;
+    try {
+      await withTransientRetry(
+        () => fetchTimeline(stalledClient, "bookmark", { count: 1, fetchAll: false }),
+        {
+          label: "twitter-bookmarks",
+          maxAttempts: 4,
+          baseDelayMs: 5,
+          sleep: async () => {},
+          logger: () => {},
+        },
+      );
+    } catch (error) {
+      caught500 = error;
+    }
+
+    assert.ok(caught500, "expected stalled HTTP 500 timeline to throw");
+    assert.equal(stalled500Calls, 1);
+    assert.equal((caught500 as { httpStatus?: number }).httpStatus, 500);
+    assert.deepEqual(classifySyncFailure("twitter_bookmarks", caught500), {
+      failureClass: "http_500",
+      retryable: false,
+    });
+  } finally {
+    for (const res of openResponses) {
+      res.end();
+    }
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
@@ -1893,7 +2183,10 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.match(content, /_build_hc_summary/);
   assert.match(content, /_alloc_temp/);
   assert.match(content, /_fail_init/);
+  assert.match(content, /_hc_ping_url_line/);
   assert.match(content, /_hc_ping_body/);
+  assert.match(content, /curl -fsS -m [0-9]+ -X POST -K -/);
+  assert.doesNotMatch(content, /curl[^\n]*"\$url"/);
   assert.match(content, /SUMMARY_LOG=/);
   assert.match(content, /typeset -i rc=1/);
   assert.doesNotMatch(content, /\$\{RUN_LOG\}\.summary/);
@@ -1988,8 +2281,10 @@ exit 99
       await assert.rejects(() => access(bunCalls, constants.F_OK));
 
       const curlRecorded = await readFile(curlLog, "utf8");
+      assert.doesNotMatch(curlRecorded, /^ARGS:.*hc\.example\.invalid/m);
+      assert.match(curlRecorded, /^ARGS:.*-K -/m);
       assert.doesNotMatch(curlRecorded, /\/start/);
-      assert.match(curlRecorded, /https:\/\/hc\.example\.invalid\/ping-id\/fail/);
+      assert.match(curlRecorded, /^url = "https:\/\/hc\.example\.invalid\/ping-id\/fail"$/m);
       assert.match(
         curlRecorded,
         /SYNC_RESULT status=failed stage=init class=other retryable=false/,
@@ -2073,8 +2368,10 @@ exit 99
         await assert.rejects(() => access(bunCalls, constants.F_OK));
         if (expectFailPing) {
           const curlRecorded = await readFile(curlLog, "utf8");
+          assert.doesNotMatch(curlRecorded, /^ARGS:.*hc\.example\.invalid/m);
+          assert.match(curlRecorded, /^ARGS:.*-K -/m);
           assert.doesNotMatch(curlRecorded, /\/start/);
-          assert.match(curlRecorded, /https:\/\/hc\.example\.invalid\/ping-id\/fail/);
+          assert.match(curlRecorded, /^url = "https:\/\/hc\.example\.invalid\/ping-id\/fail"$/m);
           assert.match(curlRecorded, /SYNC_RESULT status=failed stage=init class=other retryable=false/);
         } else {
           await assert.rejects(() => access(curlLog, constants.F_OK));

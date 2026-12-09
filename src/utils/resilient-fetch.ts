@@ -31,6 +31,7 @@ export interface ResilientFetchOptions {
   safePostPaths?: ReadonlySet<string>;
   allowedLogPaths?: ReadonlySet<string>;
   baseFetch?: FetchLike;
+  onResponseHeaders?: (response: Response) => void;
   sleep?: (ms: number) => Promise<void>;
   logger?: (message: string) => void;
 }
@@ -594,6 +595,18 @@ async function readResponseBodyWithSignal(
   return merged;
 }
 
+function isPostgrestSwallowed404Body(bytes: Uint8Array): boolean {
+  const text = new TextDecoder().decode(bytes);
+  if (text === "") {
+    return true;
+  }
+  try {
+    return Array.isArray(JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
 export function createResilientFetch(
   options: ResilientFetchOptions = {},
 ): FetchLike {
@@ -609,6 +622,7 @@ export function createResilientFetch(
   const baseFetch =
     options.baseFetch ??
     ((input, init) => fetch(input as Parameters<typeof fetch>[0], init));
+  const onResponseHeaders = options.onResponseHeaders;
   const customSleep = options.sleep;
   const logger = options.logger ?? defaultLogger;
 
@@ -701,6 +715,8 @@ export function createResilientFetch(
         continue;
       }
 
+      onResponseHeaders?.(response);
+
       if (
         attempt < maxAttempts &&
         RETRYABLE_STATUS_CODES.has(response.status) &&
@@ -717,6 +733,15 @@ export function createResilientFetch(
         );
         await sleepWithAbort(delayMs, callerSignal, customSleep);
         continue;
+      }
+
+      if (response.status === 404 && response.body === null) {
+        cleanup();
+        return new Response(JSON.stringify({ message: "HTTP 404" }), {
+          status: 404,
+          statusText: response.statusText,
+          headers: { "content-type": "application/json" },
+        });
       }
 
       if (
@@ -756,6 +781,13 @@ export function createResilientFetch(
         }
 
         cleanup();
+        if (response.status === 404 && isPostgrestSwallowed404Body(buffered)) {
+          return new Response(JSON.stringify({ message: "HTTP 404" }), {
+            status: 404,
+            statusText: response.statusText,
+            headers: { "content-type": "application/json" },
+          });
+        }
         const bufferedHeaders = new Headers(response.headers);
         bufferedHeaders.delete("content-encoding");
         bufferedHeaders.delete("content-length");

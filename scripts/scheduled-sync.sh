@@ -12,32 +12,45 @@ if [[ -r "$HOME/.config/agent-infra/tweet-vault-hc.env" ]]; then
   set +a
 fi
 
+_hc_ping_url_line() {
+  local suffix="$1"
+  local url="${HC_PING_TWEET_VAULT_SYNC:-}"
+  [[ "$url" == https://* ]] || return 1
+  [[ "$url" != *$'\n'* && "$url" != *$'\r'* ]] || return 1
+  url="${url%/}${suffix}"
+  url="${url//\\/\\\\}"
+  url="${url//\"/\\\"}"
+  printf 'url = "%s"\n' "$url"
+}
+
 _hc_ping() {
   local suffix="$1"
   local body_file="${2:-}"
-  local url="${HC_PING_TWEET_VAULT_SYNC:-}"
-  [[ "$url" == https://* ]] || return 0
-  url="${url%/}${suffix}"
+  local url_line
+  url_line=$(_hc_ping_url_line "$suffix") || return 0
   if [[ -n "$body_file" && -f "$body_file" ]]; then
-    curl -fsS -m 10 -X POST --data-binary @"$body_file" "$url" >/dev/null 2>&1 || true
+    printf '%s\n' "$url_line" | curl -fsS -m 10 -X POST -K - --data-binary @"$body_file" >/dev/null 2>&1 || true
   else
-    curl -fsS -m 8 -X POST "$url" >/dev/null 2>&1 || true
+    printf '%s\n' "$url_line" | curl -fsS -m 8 -X POST -K - >/dev/null 2>&1 || true
   fi
 }
 
 _hc_ping_body() {
   local suffix="$1"
-  local url="${HC_PING_TWEET_VAULT_SYNC:-}"
-  [[ "$url" == https://* ]] || { cat >/dev/null; return 0; }
-  url="${url%/}${suffix}"
-  curl -fsS -m 10 -X POST --data-binary @- "$url" >/dev/null 2>&1 || true
+  local body="$2"
+  local url_line
+  url_line=$(_hc_ping_url_line "$suffix") || return 0
+  body="${body//\\/\\\\}"
+  body="${body//\"/\\\"}"
+  body="${body//$'\n'/\\n}"
+  body="${body//$'\r'/\\r}"
+  printf '%s\ndata-binary = "%s"\n' "$url_line" "$body" | curl -fsS -m 10 -X POST -K - >/dev/null 2>&1 || true
 }
 
 _fail_init() {
   local reason="${1:-init_error}"
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') init failed: ${reason} ===" >> logs/sync.log 2>/dev/null || true
-  printf 'exit=1\nduration_s=0\nattempts=0\nSYNC_RESULT status=failed stage=init class=other retryable=false\n' |
-    _hc_ping_body "/fail"
+  _hc_ping_body "/fail" $'exit=1\nduration_s=0\nattempts=0\nSYNC_RESULT status=failed stage=init class=other retryable=false\n'
   exit 1
 }
 
@@ -247,11 +260,9 @@ if _build_hc_summary "$FINAL_ATTEMPT_LOG" "$rc" "$elapsed" "$attempts" "$total_w
   fi
 else
   if [[ $rc -eq 0 ]]; then
-    printf 'exit=0\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=ok\n' "$elapsed" "$attempts" |
-      _hc_ping_body ""
+    _hc_ping_body "" "$(printf 'exit=0\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=ok\n' "$elapsed" "$attempts")"
   else
-    printf 'exit=%s\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n' "$rc" "$elapsed" "$attempts" |
-      _hc_ping_body "/fail"
+    _hc_ping_body "/fail" "$(printf 'exit=%s\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n' "$rc" "$elapsed" "$attempts")"
   fi
 fi
 exit $rc
