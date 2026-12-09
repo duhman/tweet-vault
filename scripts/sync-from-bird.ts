@@ -36,6 +36,7 @@ import {
   classifyErrorReason,
   createResilientFetch,
   isTransientNetworkError,
+  parseRetryAfterMs,
   withTransientRetry,
   type FetchLike,
 } from "../src/utils/resilient-fetch.js";
@@ -44,7 +45,7 @@ import { fileURLToPath } from "url";
 // override: true ensures project .env wins over stale shell exports
 config({ override: true });
 
-interface CliOptions {
+export interface CliOptions {
   fetchAll: boolean;
   count: number;
   maxPages?: number;
@@ -56,7 +57,7 @@ interface CliOptions {
   embedRounds: number;
 }
 
-interface TimelineFetchResult {
+export interface TimelineFetchResult {
   kind: InteractionType;
   tweets: TweetData[];
   nextCursor?: string;
@@ -192,6 +193,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
     signal?: AbortSignal;
     latchNonRetryableStatus: boolean;
     nonRetryableStatus?: number;
+    retryAfterMs?: number;
     currentPageKey?: string;
     lastPageSucceeded?: boolean;
   };
@@ -261,6 +263,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
       if (opContext.currentPageKey === undefined) {
         opContext.currentPageKey = pageKey;
         opContext.lastPageSucceeded = false;
+        opContext.retryAfterMs = undefined;
       } else if (
         pageKey !== opContext.currentPageKey &&
         opContext.lastPageSucceeded &&
@@ -269,12 +272,24 @@ export function attachBodySafeFetchTimeout<T extends object>(
       ) {
         opContext.currentPageKey = pageKey;
         opContext.lastPageSucceeded = false;
+        opContext.retryAfterMs = undefined;
         startOperationBudget(opContext);
       }
     }
     const response = await deadlineFetch(input, init);
     if (opContext?.latchNonRetryableStatus && pageKey !== undefined && response.ok) {
       opContext.lastPageSucceeded = true;
+    }
+    if (opContext && response.ok) {
+      opContext.retryAfterMs = undefined;
+    } else if (opContext && RETRYABLE_STATUS_CODES.has(response.status)) {
+      const parsedRetryAfter = parseRetryAfterMs(
+        response.headers.get("retry-after"),
+        -1,
+      );
+      if (parsedRetryAfter >= 0) {
+        opContext.retryAfterMs = parsedRetryAfter;
+      }
     }
     if (
       opContext?.latchNonRetryableStatus &&
@@ -344,11 +359,12 @@ export function attachBodySafeFetchTimeout<T extends object>(
         ) {
           return fn(...args);
         }
+        const nestedContext: OperationContext = {
+          signal: existingContext.signal,
+          latchNonRetryableStatus,
+        };
         const nestedResult = await operationContextStorage.run(
-          {
-            signal: existingContext.signal,
-            latchNonRetryableStatus,
-          },
+          nestedContext,
           () => fn(...args),
         );
         if (
@@ -360,6 +376,17 @@ export function attachBodySafeFetchTimeout<T extends object>(
           (nestedResult as { success?: unknown }).success === true
         ) {
           startOperationBudget(existingContext);
+        } else if (
+          nestedContext.retryAfterMs !== undefined &&
+          typeof nestedResult === "object" &&
+          nestedResult !== null &&
+          (nestedResult as { success?: unknown }).success === false
+        ) {
+          existingContext.retryAfterMs = nestedContext.retryAfterMs;
+          return {
+            ...nestedResult,
+            retryAfterMs: nestedContext.retryAfterMs,
+          };
         }
         return nestedResult;
       }
@@ -372,17 +399,23 @@ export function attachBodySafeFetchTimeout<T extends object>(
           fn(...args),
         );
         if (
-          opContext.nonRetryableStatus !== undefined &&
           typeof result === "object" &&
           result !== null &&
           (result as { success?: unknown }).success === false
         ) {
-          const errStr = String((result as { error?: unknown }).error ?? "");
-          const expectedPrefix = `HTTP ${opContext.nonRetryableStatus}`;
-          if (!errStr.startsWith(expectedPrefix)) {
+          if (opContext.nonRetryableStatus !== undefined) {
+            const errStr = String((result as { error?: unknown }).error ?? "");
+            const expectedPrefix = `HTTP ${opContext.nonRetryableStatus}`;
+            if (!errStr.startsWith(expectedPrefix)) {
+              return {
+                ...result,
+                error: expectedPrefix,
+              };
+            }
+          } else if (opContext.retryAfterMs !== undefined) {
             return {
               ...result,
-              error: expectedPrefix,
+              retryAfterMs: opContext.retryAfterMs,
             };
           }
         }
@@ -474,8 +507,16 @@ async function userIdFromSession(client: TwitterClient): Promise<string | null> 
     headers: { cookie: c.cookieHeader, "user-agent": c.userAgent },
   });
   if (RETRYABLE_STATUS_CODES.has(response.status)) {
+    const parsedRetryAfter = parseRetryAfterMs(
+      response.headers.get("retry-after"),
+      -1,
+    );
     await response.body?.cancel().catch(() => undefined);
-    throw new Error(`HTTP ${response.status} from x.com/home`);
+    const err = new Error(`HTTP ${response.status} from x.com/home`);
+    if (parsedRetryAfter >= 0) {
+      (err as { retryAfterMs?: number }).retryAfterMs = parsedRetryAfter;
+    }
+    throw err;
   }
   const userId = userIdFromSetCookie(response.headers.getSetCookie?.() ?? []);
   await response.body?.cancel().catch(() => undefined);
@@ -521,13 +562,13 @@ function toExportedTweet(tweet: TweetData): object {
   };
 }
 
-async function fetchTimeline(
+export async function fetchTimeline(
   client: TwitterClient,
   kind: InteractionType,
-  options: CliOptions,
+  options: Pick<CliOptions, "fetchAll" | "count" | "maxPages" | "cursor">,
 ): Promise<TimelineFetchResult> {
   const timelineClient = client as any;
-  let result: SearchResult;
+  let result: SearchResult & { retryAfterMs?: unknown };
 
   if (kind === "bookmark") {
     result = options.fetchAll
@@ -546,7 +587,14 @@ async function fetchTimeline(
   }
 
   if (!result.success) {
-    throw new Error(result.error || `Failed to fetch ${kind} timeline`);
+    const err = new Error(result.error || `Failed to fetch ${kind} timeline`);
+    if (
+      typeof result.retryAfterMs === "number" &&
+      Number.isFinite(result.retryAfterMs)
+    ) {
+      (err as { retryAfterMs?: number }).retryAfterMs = result.retryAfterMs;
+    }
+    throw err;
   }
 
   return {
@@ -642,6 +690,14 @@ export async function main() {
         );
         if (!resolved.success && resolved.error) {
           const err = new Error(resolved.error);
+          const rawRetryAfter = (resolved as { retryAfterMs?: unknown })
+            .retryAfterMs;
+          if (
+            typeof rawRetryAfter === "number" &&
+            Number.isFinite(rawRetryAfter)
+          ) {
+            (err as { retryAfterMs?: number }).retryAfterMs = rawRetryAfter;
+          }
           if (isTransientNetworkError(err)) {
             throw err;
           }

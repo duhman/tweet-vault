@@ -316,7 +316,7 @@ function isIdempotentRequest(
   return Boolean(safePostPaths?.has(pathname));
 }
 
-function parseRetryAfterMs(
+export function parseRetryAfterMs(
   headerValue: string | null,
   fallbackMs: number,
 ): number {
@@ -727,7 +727,46 @@ export function createResilientFetch(
         return response;
       }
 
-      if (attempt < maxAttempts) {
+      const isNonRetryableErrorResponse =
+        response.status >= 400 && !RETRYABLE_STATUS_CODES.has(response.status);
+      if (isNonRetryableErrorResponse) {
+        let buffered: Uint8Array<ArrayBuffer>;
+        try {
+          buffered = await readResponseBodyWithSignal(
+            response.body,
+            controller.signal,
+          );
+        } catch (error) {
+          cleanup();
+
+          if (callerSignal?.aborted) {
+            throw error;
+          }
+
+          return new Response(
+            JSON.stringify({
+              message: `HTTP ${response.status} (${classifyErrorReason(error, timedOut)})`,
+            }),
+            {
+              status: response.status,
+              statusText: response.statusText,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+
+        cleanup();
+        const bufferedHeaders = new Headers(response.headers);
+        bufferedHeaders.delete("content-encoding");
+        bufferedHeaders.delete("content-length");
+        return new Response(buffered, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: bufferedHeaders,
+        });
+      }
+
+      if (attempt < maxAttempts && response.status < 400) {
         let buffered: Uint8Array<ArrayBuffer>;
         try {
           buffered = await readResponseBodyWithSignal(
@@ -803,7 +842,15 @@ export async function withTransientRetry<T>(
         throw error;
       }
 
-      const delayMs = baseDelayMs * 2 ** (attempt - 1);
+      const rawRetryAfter =
+        typeof error === "object" && error !== null
+          ? (error as { retryAfterMs?: unknown }).retryAfterMs
+          : undefined;
+      const retryAfterMs =
+        typeof rawRetryAfter === "number" && Number.isFinite(rawRetryAfter)
+          ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(rawRetryAfter)))
+          : undefined;
+      const delayMs = retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1);
       logger(
         `  ⚠️  ${label}: transient failure (${classifyErrorReason(error, false)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
       );

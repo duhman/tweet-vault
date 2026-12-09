@@ -455,14 +455,24 @@ function rowsToTopList(rows: Array<{ value: string | null }>): string[] {
   return rows.filter((row) => row.value).map((row) => row.value as string);
 }
 
-function isMissingRpcFunctionError(error: any): boolean {
+function isMissingVaultStatsRpcError(error: any): boolean {
   if (!error || typeof error !== "object") {
     return false;
   }
   const code =
     typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
-  if (code === "PGRST202" || code === "42883") {
-    return true;
+  const msg =
+    typeof error.message === "string" ? error.message.toLowerCase() : "";
+  const namesVaultStats = /\bvault_stats\b/.test(msg);
+
+  if (code === "PGRST202") {
+    return msg.length === 0 || namesVaultStats;
+  }
+  if (code === "42883") {
+    return namesVaultStats;
+  }
+  if (code.length > 0) {
+    return false;
   }
   const rawStatus =
     typeof error.httpStatus === "number"
@@ -470,16 +480,12 @@ function isMissingRpcFunctionError(error: any): boolean {
       : typeof error.status === "number"
         ? error.status
         : undefined;
-  if (rawStatus === 404 && typeof error.message === "string") {
-    const msg = error.message.toLowerCase();
-    return (
-      msg.includes("could not find the function") ||
-      msg.includes("vault_stats") ||
-      msg.includes("schema cache") ||
-      msg.includes("does not exist")
-    );
-  }
-  return false;
+  return (
+    rawStatus === 404 &&
+    namesVaultStats &&
+    (msg.includes("could not find the function") ||
+      (msg.includes("function") && msg.includes("does not exist")))
+  );
 }
 
 export async function getStats(client?: any): Promise<TweetVaultStats> {
@@ -488,7 +494,7 @@ export async function getStats(client?: any): Promise<TweetVaultStats> {
   const rpcResult = await supabase.rpc("vault_stats");
   const rpcError = extractSupabaseError(rpcResult);
   if (rpcError) {
-    if (!isMissingRpcFunctionError(rpcError)) {
+    if (!isMissingVaultStatsRpcError(rpcError)) {
       throw rpcError;
     }
   } else if (rpcResult.data) {

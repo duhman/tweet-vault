@@ -35,6 +35,7 @@ import {
 import {
   attachBodySafeFetchTimeout,
   classifySyncFailure,
+  fetchTimeline,
 } from "../scripts/sync-from-bird.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1420,6 +1421,27 @@ test("getStats propagates non-missing vault_stats RPC failures even when fallbac
     ),
     { status: 500, body: { code: "PGRST500", message: "internal error" } },
     { status: 404, body: { message: "not found" } },
+    {
+      status: 404,
+      body: {
+        code: "42P01",
+        message: 'relation "tweet_vault.tweet_interactions" does not exist',
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function tweet_vault.missing_helper() does not exist",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42P01",
+        message: 'relation "vault_stats" does not exist',
+      },
+    },
   ];
 
   for (const { status, body } of rpcFailureCases) {
@@ -1464,6 +1486,43 @@ test("getStats propagates non-missing vault_stats RPC failures even when fallbac
     assert.equal((caught as { httpStatus?: number }).httpStatus, status);
     assert.equal(fallbackQueried, false);
   }
+
+  // Genuine missing vault_stats 42883 triggers fallback reads cleanly
+  let fallbackUsedOnMissingVaultStats = false;
+  const fallbackSb = createClient("https://example.supabase.co", "stub-key", {
+    db: { schema: "tweet_vault" },
+    global: {
+      fetch: createResilientFetch({
+        label: "supabase",
+        maxAttempts: 1,
+        sleep: async () => {},
+        logger: () => {},
+        baseFetch: async (input) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes("/rest/v1/rpc/vault_stats")) {
+            return new Response(
+              JSON.stringify({
+                code: "42883",
+                message: "function tweet_vault.vault_stats() does not exist",
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          fallbackUsedOnMissingVaultStats = true;
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: {
+              "content-range": "*/0",
+              "content-type": "application/json",
+            },
+          });
+        },
+      }) as typeof fetch,
+    },
+  });
+  const fallbackStats = await getStats(fallbackSb);
+  assert.equal(fallbackUsedOnMissingVaultStats, true);
+  assert.equal(fallbackStats.total_tweets, 0);
 });
 
 test("attachBodySafeFetchTimeout gives each healthy paginated timeline page a fresh deadline", async () => {
@@ -1690,6 +1749,124 @@ test("createResilientFetch retries mid-body timeouts and stream stalls on replay
     }
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("createResilientFetch does not replay stalled 412 or 500 error bodies on Supabase upserts", async () => {
+  for (const status of [412, 500] as const) {
+    const openResponses: Array<{ end: () => void }> = [];
+    let postAttempts = 0;
+    const server = createServer((req, res) => {
+      if (req.method === "GET" && req.url?.includes("select=tweet_id")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("[]");
+        return;
+      }
+      postAttempts += 1;
+      if (postAttempts === 1) {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.write('{"message":"rejected"');
+        openResponses.push(res);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("[]");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const sb = createClient("https://example.supabase.co", "stub-key", {
+        db: { schema: "tweet_vault" },
+        global: {
+          fetch: createResilientFetch({
+            label: "supabase",
+            timeoutMs: 40,
+            maxAttempts: 4,
+            baseDelayMs: 5,
+            sleep: async () => {},
+            logger: () => {},
+            baseFetch: (input, init) => {
+              const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+              const parsed = new URL(rawUrl);
+              return fetch(`${serverUrl}${parsed.pathname}${parsed.search}`, init);
+            },
+          }) as typeof fetch,
+        },
+      });
+
+      let caught: unknown;
+      try {
+        await upsertTweets(
+          [{ tweet_id: "1", author_username: "alice", content: "hello" }],
+          sb as any,
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      assert.ok(caught, `expected stalled HTTP ${status} upsert to throw`);
+      assert.equal(postAttempts, 1, `HTTP ${status} body stall must not replay POST`);
+      assert.equal((caught as { httpStatus?: number }).httpStatus, status);
+      assert.deepEqual(classifySyncFailure("upsert_tweets", caught), {
+        failureClass: `http_${status}`,
+        retryable: false,
+      });
+    } finally {
+      for (const res of openResponses) {
+        res.end();
+      }
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+});
+
+test("withTransientRetry honors Retry-After delays propagated through fetchTimeline on HTTP 429", async () => {
+  for (const [retryAfterHeader, expectedDelay] of [
+    ["2", 2_000],
+    ["60", MAX_RETRY_AFTER_MS],
+  ] as const) {
+    let calls = 0;
+    const delays: number[] = [];
+    const client = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    attachBodySafeFetchTimeout(client, 100, async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": retryAfterHeader },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: { bookmark_timeline_v2: { timeline: { instructions: [] } } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const timeline = await withTransientRetry(
+      () => fetchTimeline(client, "bookmark", { count: 1, fetchAll: false }),
+      {
+        label: "twitter-bookmarks",
+        maxAttempts: 4,
+        baseDelayMs: 1_000,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        logger: () => {},
+      },
+    );
+
+    assert.equal(calls, 2);
+    assert.deepEqual(delays, [expectedDelay]);
+    assert.deepEqual(timeline.tweets, []);
   }
 });
 
