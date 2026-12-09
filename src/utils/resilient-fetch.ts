@@ -7,6 +7,19 @@ export const RETRYABLE_STATUS_CODES = new Set([
   408, 429, 502, 503, 504, 520, 521, 522, 523, 524,
 ]);
 
+const IDEMPOTENT_METHODS = new Set([
+  "GET",
+  "HEAD",
+  "OPTIONS",
+  "PUT",
+  "DELETE",
+  "PATCH",
+]);
+
+const NULL_BODY_STATUS_CODES = new Set([204, 205, 304]);
+
+const SAFE_LOG_PATH_PATTERN = /^\/rest\/v1\/(?:rpc\/)?[a-zA-Z0-9_]+$/;
+
 export type FetchLike = (
   input: string | URL | Request,
   init?: RequestInit,
@@ -17,6 +30,7 @@ export interface ResilientFetchOptions {
   timeoutMs?: number;
   maxAttempts?: number;
   baseDelayMs?: number;
+  safePostPaths?: ReadonlySet<string>;
   baseFetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   logger?: (message: string) => void;
@@ -73,7 +87,15 @@ const TRANSIENT_MESSAGE_SUBSTRINGS = [
 ];
 
 const TRANSIENT_HTTP_MESSAGE_PATTERN =
-  /\bhttp\s+(?:408|429|50[234]|52[0-4])\b/i;
+  /\bhttp\s+(408|429|50[234]|52[0-4])\b/i;
+
+const NON_RETRYABLE_HTTP_MESSAGE_PATTERN =
+  /\bhttp\s+(?:400|401|402|403|404|405|409|410|422|500)\b/i;
+
+const PERMANENT_AUTH_SUBSTRINGS = [
+  "could not authenticate with twitter",
+  "both authtoken and ct0 cookies are required",
+];
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +103,13 @@ function defaultSleep(ms: number): Promise<void> {
 
 function defaultLogger(message: string): void {
   console.warn(message);
+}
+
+function abortErrorFromSignal(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  return new DOMException("The operation was aborted", "AbortError");
 }
 
 function extractErrorChain(error: unknown, maxDepth = 5): unknown[] {
@@ -101,32 +130,53 @@ function extractErrorChain(error: unknown, maxDepth = 5): unknown[] {
   return chain;
 }
 
+function getErrorMessage(item: unknown): string {
+  if (item instanceof Error) return item.message;
+  if (typeof item === "string") return item;
+  if (
+    typeof item === "object" &&
+    item !== null &&
+    "message" in item &&
+    typeof (item as { message?: unknown }).message === "string"
+  ) {
+    return (item as { message: string }).message;
+  }
+  return "";
+}
+
 export function isTransientNetworkError(error: unknown): boolean {
-  for (const item of extractErrorChain(error)) {
+  const chain = extractErrorChain(error);
+
+  for (const item of chain) {
     if (typeof item === "object" && item !== null) {
       const maybeCode = (item as { code?: unknown }).code;
       if (typeof maybeCode === "string" && TRANSIENT_ERROR_CODES.has(maybeCode)) {
         return true;
       }
+    }
+  }
 
+  for (const item of chain) {
+    const message = getErrorMessage(item);
+    if (!message) continue;
+    const lower = message.toLowerCase();
+    if (
+      NON_RETRYABLE_HTTP_MESSAGE_PATTERN.test(message) ||
+      PERMANENT_AUTH_SUBSTRINGS.some((substring) => lower.includes(substring))
+    ) {
+      return false;
+    }
+  }
+
+  for (const item of chain) {
+    if (typeof item === "object" && item !== null) {
       const maybeName = (item as { name?: unknown }).name;
       if (maybeName === "TimeoutError" || maybeName === "AbortError") {
         return true;
       }
     }
 
-    const message =
-      item instanceof Error
-        ? item.message
-        : typeof item === "string"
-          ? item
-          : typeof item === "object" &&
-              item !== null &&
-              "message" in item &&
-              typeof (item as { message?: unknown }).message === "string"
-            ? (item as { message: string }).message
-            : "";
-
+    const message = getErrorMessage(item);
     if (!message) continue;
 
     const lower = message.toLowerCase();
@@ -144,7 +194,7 @@ export function isTransientNetworkError(error: unknown): boolean {
   return false;
 }
 
-function redactUrlPathname(input: string | URL | Request): string {
+function extractRawPathname(input: string | URL | Request): string {
   const rawUrl =
     typeof input === "string"
       ? input
@@ -158,6 +208,11 @@ function redactUrlPathname(input: string | URL | Request): string {
   } catch {
     return rawUrl.split(/[?#]/)[0] || "/";
   }
+}
+
+function describeSafeTarget(input: string | URL | Request): string {
+  const pathname = extractRawPathname(input);
+  return SAFE_LOG_PATH_PATTERN.test(pathname) ? pathname : "[path redacted]";
 }
 
 function extractMethod(
@@ -180,6 +235,35 @@ function isNonReplayableBody(
   return false;
 }
 
+function isIdempotentRequest(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  safePostPaths: ReadonlySet<string> | undefined,
+): boolean {
+  const method = extractMethod(input, init);
+  if (IDEMPOTENT_METHODS.has(method)) {
+    return true;
+  }
+
+  if (method !== "POST") {
+    return false;
+  }
+
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  const prefer = headers.get("prefer")?.toLowerCase() ?? "";
+  if (
+    prefer.includes("resolution=merge-duplicates") ||
+    prefer.includes("resolution=ignore-duplicates")
+  ) {
+    return true;
+  }
+
+  const pathname = extractRawPathname(input);
+  return Boolean(safePostPaths?.has(pathname));
+}
+
 function parseRetryAfterMs(
   headerValue: string | null,
   fallbackMs: number,
@@ -198,21 +282,61 @@ function parseRetryAfterMs(
   return fallbackMs;
 }
 
-function formatShortError(error: unknown, timedOut: boolean): string {
+function classifyErrorReason(error: unknown, timedOut: boolean): string {
   if (timedOut) return "request timeout";
-  if (error instanceof Error) {
-    const code = (error as { code?: unknown }).code;
-    const raw =
-      typeof code === "string" && code.length > 0
-        ? `${code}: ${error.message}`
-        : error.message || error.name;
-    const sanitized = raw
-      .replace(/https?:\/\/[^\s?#]+\?[^\s]*/gi, "[url]")
-      .split("\n")[0]
-      .trim();
-    return sanitized.slice(0, 140) || error.name;
+
+  const chain = extractErrorChain(error);
+  for (const item of chain) {
+    if (typeof item === "object" && item !== null) {
+      const maybeCode = (item as { code?: unknown }).code;
+      if (typeof maybeCode === "string" && TRANSIENT_ERROR_CODES.has(maybeCode)) {
+        return maybeCode;
+      }
+    }
   }
-  return String(error).split("\n")[0].slice(0, 140);
+
+  for (const item of chain) {
+    if (typeof item === "object" && item !== null) {
+      const maybeName = (item as { name?: unknown }).name;
+      if (maybeName === "TimeoutError") return "timeout";
+      if (maybeName === "AbortError") return "aborted";
+    }
+  }
+
+  for (const item of chain) {
+    const message = getErrorMessage(item);
+    if (!message) continue;
+    const httpMatch = TRANSIENT_HTTP_MESSAGE_PATTERN.exec(message);
+    if (httpMatch) return `HTTP ${httpMatch[1]}`;
+
+    const lower = message.toLowerCase();
+    if (lower.includes("socket connection was closed") || lower.includes("connection closed")) {
+      return "socket closed";
+    }
+    if (lower.includes("econnreset") || lower.includes("connection reset")) {
+      return "ECONNRESET";
+    }
+    if (lower.includes("enotfound")) return "ENOTFOUND";
+    if (lower.includes("eai_again")) return "EAI_AGAIN";
+    if (lower.includes("etimedout")) return "ETIMEDOUT";
+    if (lower.includes("econnrefused")) return "ECONNREFUSED";
+    if (lower.includes("epipe")) return "EPIPE";
+    if (lower.includes("enetunreach")) return "ENETUNREACH";
+    if (lower.includes("ehostunreach")) return "EHOSTUNREACH";
+    if (lower.includes("econnaborted")) return "ECONNABORTED";
+    if (lower.includes("timed out") || lower.includes("timeout")) return "timeout";
+    if (lower.includes("the operation was aborted")) return "aborted";
+    if (
+      lower.includes("fetch failed") ||
+      lower.includes("network error") ||
+      lower.includes("failed to fetch") ||
+      lower.includes("unable to connect")
+    ) {
+      return "network error";
+    }
+  }
+
+  return "transient error";
 }
 
 function withConnectionClose(
@@ -229,6 +353,124 @@ function withConnectionClose(
   };
 }
 
+function resolveCallerSignals(
+  input: string | URL | Request,
+  init?: RequestInit,
+): AbortSignal[] {
+  const signals: AbortSignal[] = [];
+  if (input instanceof Request && input.signal) {
+    signals.push(input.signal);
+  }
+  if (init?.signal && !signals.includes(init.signal)) {
+    signals.push(init.signal);
+  }
+  return signals;
+}
+
+async function sleepWithAbort(
+  delayMs: number,
+  callerSignals: AbortSignal[],
+  customSleep: ((ms: number) => Promise<void>) | undefined,
+): Promise<void> {
+  const preAborted = callerSignals.find((signal) => signal.aborted);
+  if (preAborted) {
+    throw abortErrorFromSignal(preAborted);
+  }
+  if (delayMs <= 0) return;
+  if (callerSignals.length === 0) {
+    await (customSleep ?? defaultSleep)(delayMs);
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    const cleanups: Array<() => void> = [];
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timerId !== undefined) clearTimeout(timerId);
+      for (const cleanup of cleanups) cleanup();
+      fn();
+    };
+
+    for (const signal of callerSignals) {
+      const onAbort = () => finish(() => reject(abortErrorFromSignal(signal)));
+      signal.addEventListener("abort", onAbort, { once: true });
+      cleanups.push(() => signal.removeEventListener("abort", onAbort));
+    }
+
+    if (customSleep) {
+      customSleep(delayMs).then(
+        () => finish(resolve),
+        (err) => finish(() => reject(err)),
+      );
+    } else {
+      timerId = setTimeout(() => finish(resolve), delayMs);
+    }
+  });
+}
+
+function wrapResponseWithBodyLifecycle(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  cleanup: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let cleaned = false;
+
+  const finish = () => {
+    if (cleaned) return;
+    cleaned = true;
+    cleanup();
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (signal.aborted) {
+        const reason = abortErrorFromSignal(signal);
+        await reader.cancel(reason).catch(() => undefined);
+        finish();
+        controller.error(reason);
+        return;
+      }
+
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(abortErrorFromSignal(signal));
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+      const readPromise = reader.read();
+      readPromise.catch(() => undefined);
+
+      try {
+        const result = await Promise.race([readPromise, abortPromise]);
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+        if (result.done) {
+          finish();
+          controller.close();
+          return;
+        }
+        controller.enqueue(result.value);
+      } catch (error) {
+        if (onAbort) signal.removeEventListener("abort", onAbort);
+        await reader.cancel(error).catch(() => undefined);
+        finish();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason).catch(() => undefined);
+      } finally {
+        finish();
+      }
+    },
+  });
+}
+
 export function createResilientFetch(
   options: ResilientFetchOptions = {},
 ): FetchLike {
@@ -239,49 +481,75 @@ export function createResilientFetch(
     options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
   );
   const baseDelayMs = Math.max(0, options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS);
+  const safePostPaths = options.safePostPaths;
   const baseFetch =
     options.baseFetch ??
     ((input, init) => fetch(input as Parameters<typeof fetch>[0], init));
-  const sleep = options.sleep ?? defaultSleep;
+  const customSleep = options.sleep;
   const logger = options.logger ?? defaultLogger;
 
   return async (
     input: string | URL | Request,
     init?: RequestInit,
   ): Promise<Response> => {
-    const maxAttempts = isNonReplayableBody(input, init)
-      ? 1
-      : configuredMaxAttempts;
+    const idempotent = isIdempotentRequest(input, init, safePostPaths);
+    const maxAttempts =
+      !idempotent || isNonReplayableBody(input, init)
+        ? 1
+        : configuredMaxAttempts;
     const method = extractMethod(input, init);
-    const safePathname = redactUrlPathname(input);
-    const callerSignal = init?.signal;
+    const safeTarget = describeSafeTarget(input);
+    const callerSignals = resolveCallerSignals(input, init);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const baseAttemptInit =
-        attempt > 1 ? withConnectionClose(input, init) : init;
+      const shouldForceFreshSocket = attempt > 1 || !idempotent;
+      const baseAttemptInit = shouldForceFreshSocket
+        ? withConnectionClose(input, init)
+        : init;
 
       const controller = new AbortController();
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      let onCallerAbort: (() => void) | undefined;
+      const listenerCleanups: Array<() => void> = [];
 
-      if (callerSignal?.aborted) {
-        controller.abort(callerSignal.reason);
+      const cleanup = () => {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        while (listenerCleanups.length > 0) {
+          const remove = listenerCleanups.pop();
+          remove?.();
+        }
+      };
+
+      const preAborted = callerSignals.find((signal) => signal.aborted);
+      if (preAborted) {
+        controller.abort(abortErrorFromSignal(preAborted));
       } else {
         if (timeoutMs > 0) {
           timeoutId = setTimeout(() => {
             timedOut = true;
+            timeoutId = undefined;
+            while (listenerCleanups.length > 0) {
+              const remove = listenerCleanups.pop();
+              remove?.();
+            }
             controller.abort(
               new DOMException("Request timed out", "TimeoutError"),
             );
           }, timeoutMs);
         }
-        if (callerSignal) {
-          onCallerAbort = () => {
-            if (timeoutId !== undefined) clearTimeout(timeoutId);
-            controller.abort(callerSignal.reason);
+
+        for (const signal of callerSignals) {
+          const onCallerAbort = () => {
+            cleanup();
+            controller.abort(abortErrorFromSignal(signal));
           };
-          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+          signal.addEventListener("abort", onCallerAbort, { once: true });
+          listenerCleanups.push(() =>
+            signal.removeEventListener("abort", onCallerAbort),
+          );
         }
       }
 
@@ -292,12 +560,10 @@ export function createResilientFetch(
           signal: controller.signal,
         });
       } catch (error) {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-        if (callerSignal && onCallerAbort) {
-          callerSignal.removeEventListener("abort", onCallerAbort);
-        }
+        cleanup();
 
-        if (callerSignal?.aborted) {
+        const abortedByCaller = callerSignals.find((signal) => signal.aborted);
+        if (abortedByCaller) {
           throw error;
         }
 
@@ -310,35 +576,52 @@ export function createResilientFetch(
 
         const delayMs = baseDelayMs * 2 ** (attempt - 1);
         logger(
-          `  ⚠️  ${label}: ${method} ${safePathname} failed (${formatShortError(error, timedOut)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
+          `  ⚠️  ${label}: ${method} ${safeTarget} failed (${classifyErrorReason(error, timedOut)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
         );
-        await sleep(delayMs);
+        await sleepWithAbort(delayMs, callerSignals, customSleep);
         continue;
       }
 
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
-      if (callerSignal && onCallerAbort) {
-        callerSignal.removeEventListener("abort", onCallerAbort);
-      }
-
+      const abortedByCaller = callerSignals.find((signal) => signal.aborted);
       if (
         attempt < maxAttempts &&
         RETRYABLE_STATUS_CODES.has(response.status) &&
-        !callerSignal?.aborted
+        !abortedByCaller
       ) {
         const delayMs = parseRetryAfterMs(
           response.headers.get("retry-after"),
           baseDelayMs * 2 ** (attempt - 1),
         );
         await response.body?.cancel().catch(() => undefined);
+        cleanup();
         logger(
-          `  ⚠️  ${label}: ${method} ${safePathname} returned HTTP ${response.status}, retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
+          `  ⚠️  ${label}: ${method} ${safeTarget} returned HTTP ${response.status}, retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
         );
-        await sleep(delayMs);
+        await sleepWithAbort(delayMs, callerSignals, customSleep);
         continue;
       }
 
-      return response;
+      if (
+        response.body === null ||
+        NULL_BODY_STATUS_CODES.has(response.status)
+      ) {
+        cleanup();
+        return response;
+      }
+
+      (timeoutId as { unref?: () => void } | undefined)?.unref?.();
+
+      const wrappedBody = wrapResponseWithBodyLifecycle(
+        response.body,
+        controller.signal,
+        cleanup,
+      );
+
+      return new Response(wrappedBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
     }
 
     throw new Error(`${label}: exhausted ${maxAttempts} attempts`);
@@ -366,7 +649,7 @@ export async function withTransientRetry<T>(
 
       const delayMs = baseDelayMs * 2 ** (attempt - 1);
       logger(
-        `  ⚠️  ${label}: transient failure (${formatShortError(error, false)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
+        `  ⚠️  ${label}: transient failure (${classifyErrorReason(error, false)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
       );
       await sleep(delayMs);
     }

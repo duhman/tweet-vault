@@ -2,6 +2,7 @@
 # Scheduled tweet-vault sync (bookmarks + likes -> Supabase canonical tables).
 # Runs under launchd (net.adrianmarten.tweet-vault-sync). Logs to logs/sync.log.
 # Auth: bird CLI + Keychain/env or Safari X cookies.
+umask 077
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin"
 cd "$HOME/projects/tweet-vault" || exit 1
 mkdir -p logs
@@ -12,48 +13,34 @@ if [[ -r "$HOME/.config/agent-infra/tweet-vault-hc.env" ]]; then
   set +a
 fi
 
-LOCK_DIR="logs/.sync.lock"
-LOCK_ACQUIRED=0
+LOCK_FILE="logs/.sync.lock"
+if command -v lockf >/dev/null 2>&1; then
+  exec 9>>"$LOCK_FILE" || exit 1
+  lockf -s -t 0 9
+  lock_rc=$?
+  if [[ $lock_rc -ne 0 ]]; then
+    if [[ $lock_rc -eq 75 ]]; then
+      echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log
+      exit 0
+    fi
+    exit $lock_rc
+  fi
+elif command -v flock >/dev/null 2>&1; then
+  exec 9>>"$LOCK_FILE" || exit 1
+  if ! flock -n 9; then
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log
+    exit 0
+  fi
+fi
+
 RUN_LOG=""
+ATTEMPT1_LOG=""
+ATTEMPT2_LOG=""
 
 _cleanup() {
-  if [[ -n "$RUN_LOG" ]]; then
-    rm -f "$RUN_LOG" "${RUN_LOG}.tail"
-  fi
-  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
-    rm -rf "$LOCK_DIR"
-  fi
+  rm -f "$RUN_LOG" "${RUN_LOG}.summary" "$ATTEMPT1_LOG" "$ATTEMPT2_LOG"
 }
 trap _cleanup EXIT
-
-_acquire_lock() {
-  if mkdir "$LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$LOCK_DIR/pid"
-    LOCK_ACQUIRED=1
-    return 0
-  fi
-
-  local existing_pid=""
-  if [[ ! -r "$LOCK_DIR/pid" ]]; then
-    sleep 1
-  fi
-  if [[ -r "$LOCK_DIR/pid" ]]; then
-    existing_pid=$(<"$LOCK_DIR/pid")
-  fi
-
-  if [[ "$existing_pid" == <-> ]] && kill -0 "$existing_pid" 2>/dev/null; then
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running (pid=$existing_pid) ===" >> logs/sync.log
-    return 1
-  fi
-
-  rm -rf "$LOCK_DIR"
-  if mkdir "$LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$LOCK_DIR/pid"
-    LOCK_ACQUIRED=1
-    return 0
-  fi
-  return 1
-}
 
 _hc_ping() {
   local suffix="$1"
@@ -83,30 +70,72 @@ _resolve_probe_url() {
 _wait_for_network() {
   local probe_url="$1"
   local max_wait=30
-  local waited=0
-  while (( waited < max_wait )); do
+  local start_s=$SECONDS
+  local deadline=$(( start_s + max_wait ))
+  while true; do
     if curl -sS -m 3 -o /dev/null "$probe_url" >/dev/null 2>&1; then
+      local waited=$(( SECONDS - start_s ))
       if (( waited > 0 )); then
         echo "  network ready after ${waited}s"
       fi
       return 0
     fi
-    sleep 2
-    (( waited += 2 ))
+    local remaining=$(( deadline - SECONDS ))
+    if (( remaining <= 0 )); then
+      echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
+      return 0
+    fi
+    sleep $(( remaining < 2 ? remaining : 2 ))
   done
-  echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
-  return 0
 }
 
-_is_transient_failure() {
-  grep -qiE 'ECONNRESET|socket connection was closed|ETIMEDOUT|TimeoutError|AbortError|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|fetch failed|HTTP 50[234]|HTTP 52[0-4]|HTTP 429' "$1"
+_is_terminal_transient_failure() {
+  local log_file="$1"
+  if grep -qiE 'Could not authenticate with Twitter|Both authToken and ct0 cookies are required|(^|[^[:alnum:]_])HTTP (40[0134]|422)([^[:alnum:]_]|$)' "$log_file"; then
+    return 1
+  fi
+  grep -v 'retrying (' "$log_file" \
+    | tail -n 20 \
+    | grep -qiE 'ECONNRESET|socket connection was closed|ETIMEDOUT|TimeoutError|AbortError|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|fetch failed|HTTP 50[234]|HTTP 52[0-4]|HTTP 429'
 }
 
-if ! _acquire_lock; then
-  exit 0
-fi
+_classify_failure_summary() {
+  local log_file="$1"
+  if grep -qiE 'Could not authenticate with Twitter|Both authToken and ct0 cookies are required' "$log_file"; then
+    echo "failure_class=twitter_auth"
+  elif grep -q '57014' "$log_file"; then
+    echo "failure_class=pg_statement_timeout"
+  elif grep -qiE 'ECONNRESET|socket connection was closed' "$log_file"; then
+    echo "failure_class=socket_closed"
+  elif grep -qiE 'ETIMEDOUT|TimeoutError|AbortError|timed out' "$log_file"; then
+    echo "failure_class=timeout"
+  elif grep -qiE 'ENOTFOUND|EAI_AGAIN' "$log_file"; then
+    echo "failure_class=dns_error"
+  elif grep -qiE 'HTTP 50[234]|HTTP 52[0-4]|HTTP 429' "$log_file"; then
+    echo "failure_class=upstream_http"
+  else
+    echo "failure_class=other"
+  fi
+}
+
+_build_hc_summary() {
+  local run_log="$1"
+  local failure_log="$2"
+  local exit_code="$3"
+  local out_file="$4"
+  {
+    printf 'exit=%s\n' "$exit_code"
+    if [[ "$exit_code" -ne 0 ]]; then
+      _classify_failure_summary "$failure_log"
+    fi
+    grep -E '^(=== |Step [0-9]|  ✅ |  ⏭️  |  ❌ |  ⚠️  (supabase|supabase-public|twitter-|tweets|links|tweet_interactions)|  network ready after |  warning: network probe |🎉 Sync complete!|   Added )' "$run_log" || true
+  } | head -c 2048 > "$out_file"
+}
 
 RUN_LOG=$(mktemp)
+ATTEMPT1_LOG=$(mktemp)
+ATTEMPT2_LOG=$(mktemp)
+FINAL_ATTEMPT_LOG="$ATTEMPT1_LOG"
 PROBE_URL=$(_resolve_probe_url)
 _hc_ping "/start"
 
@@ -114,15 +143,18 @@ _hc_ping "/start"
   start_ts=$SECONDS
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') scheduled sync start ==="
   _wait_for_network "$PROBE_URL"
-  bun run sync
+  bun run sync >"$ATTEMPT1_LOG" 2>&1
   rc=$?
+  cat "$ATTEMPT1_LOG"
 
-  if [[ $rc -ne 0 ]] && _is_transient_failure "$RUN_LOG"; then
+  if [[ $rc -ne 0 ]] && _is_terminal_transient_failure "$ATTEMPT1_LOG"; then
     echo "=== transient failure detected (exit=$rc), waiting 15s and retrying once ==="
     sleep 15
     _wait_for_network "$PROBE_URL"
-    bun run sync
+    bun run sync >"$ATTEMPT2_LOG" 2>&1
     rc=$?
+    cat "$ATTEMPT2_LOG"
+    FINAL_ATTEMPT_LOG="$ATTEMPT2_LOG"
   fi
 
   elapsed=$(( SECONDS - start_ts ))
@@ -138,14 +170,10 @@ if [[ -f logs/sync.log ]]; then
 fi
 
 cat "$RUN_LOG" >> logs/sync.log
+_build_hc_summary "$RUN_LOG" "$FINAL_ATTEMPT_LOG" "$rc" "${RUN_LOG}.summary"
 if [[ $rc -eq 0 ]]; then
-  tail -c 4096 "$RUN_LOG" > "${RUN_LOG}.tail" 2>/dev/null || : > "${RUN_LOG}.tail"
-  _hc_ping "" "${RUN_LOG}.tail"
+  _hc_ping "" "${RUN_LOG}.summary"
 else
-  {
-    printf 'exit=%s\n' "$rc"
-    tail -c 8192 "$RUN_LOG" 2>/dev/null || true
-  } > "${RUN_LOG}.tail"
-  _hc_ping "/fail" "${RUN_LOG}.tail"
+  _hc_ping "/fail" "${RUN_LOG}.summary"
 fi
 exit $rc

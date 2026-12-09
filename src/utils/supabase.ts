@@ -132,7 +132,10 @@ export function getSupabaseClient(): any {
   supabaseClient = createClient(url, key, {
     db: { schema },
     global: {
-      fetch: createResilientFetch({ label: "supabase" }) as typeof fetch,
+      fetch: createResilientFetch({
+        label: "supabase",
+        safePostPaths: new Set(["/rest/v1/rpc/vault_stats"]),
+      }) as typeof fetch,
     },
   });
 
