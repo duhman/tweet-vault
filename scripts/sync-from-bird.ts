@@ -7,13 +7,16 @@
  *   bun run scripts/sync-from-bird.ts --likes-only --count=100
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { config } from "dotenv";
 import {
   TwitterClient,
   resolveCredentials,
+  runtimeQueryIds,
   type TweetData,
   type SearchResult,
 } from "@steipete/bird";
+import { createRuntimeQueryIdStore } from "@steipete/bird/dist/lib/runtime-query-ids.js";
 import { processTweets } from "../src/process/tweets.js";
 import {
   extractLinksFromTweets,
@@ -135,35 +138,112 @@ export function attachBodySafeFetchTimeout<T extends object>(
 ): T {
   const target = client as {
     fetchWithTimeout?: FetchLike;
+    fetchWithRetry?: FetchLike;
     refreshQueryIds?: () => Promise<void>;
+    getBookmarks?: (...args: unknown[]) => Promise<unknown>;
+    getLikes?: (...args: unknown[]) => Promise<unknown>;
+    getCurrentUser?: (...args: unknown[]) => Promise<unknown>;
   };
-  target.fetchWithTimeout = createResilientFetch({
+
+  const operationSignalStorage = new AsyncLocalStorage<AbortSignal>();
+  const singleRequestFetch = createResilientFetch({
     label: "twitter-http",
     timeoutMs,
     maxAttempts: 1,
     baseFetch,
   });
-  if (typeof target.refreshQueryIds === "function") {
-    const originalRefresh = target.refreshQueryIds.bind(client);
-    target.refreshQueryIds = async () => {
-      if (timeoutMs <= 0) {
-        await originalRefresh().catch(() => undefined);
-        return;
+
+  const boundedFetch: FetchLike = async (input, init) => {
+    const opSignal = operationSignalStorage.getStore();
+    if (!opSignal) {
+      return singleRequestFetch(input, init);
+    }
+    if (opSignal.aborted) {
+      throw opSignal.reason instanceof Error
+        ? opSignal.reason
+        : new DOMException("Request timed out", "TimeoutError");
+    }
+    const signal =
+      init?.signal && init.signal !== opSignal
+        ? AbortSignal.any([opSignal, init.signal])
+        : opSignal;
+    return singleRequestFetch(input, { ...init, signal });
+  };
+
+  target.fetchWithTimeout = boundedFetch;
+  if (typeof target.fetchWithRetry === "function") {
+    target.fetchWithRetry = boundedFetch;
+  }
+
+  const queryIdStore = createRuntimeQueryIdStore({
+    fetchImpl: boundedFetch as typeof fetch,
+  });
+
+  target.refreshQueryIds = async () => {
+    if (process.env.NODE_ENV === "test") {
+      return;
+    }
+    try {
+      const opSignal = operationSignalStorage.getStore();
+      if (opSignal) {
+        await queryIdStore.refresh(["Bookmarks", "Likes"], { force: true });
+      } else if (timeoutMs > 0) {
+        const controller = new AbortController();
+        const timerId = setTimeout(() => {
+          controller.abort(
+            new DOMException("Request timed out", "TimeoutError"),
+          );
+        }, timeoutMs);
+        (timerId as { unref?: () => void }).unref?.();
+        try {
+          await operationSignalStorage.run(controller.signal, () =>
+            queryIdStore.refresh(["Bookmarks", "Likes"], { force: true }),
+          );
+        } finally {
+          clearTimeout(timerId);
+        }
+      } else {
+        await queryIdStore.refresh(["Bookmarks", "Likes"], { force: true });
       }
-      let timerId: ReturnType<typeof setTimeout> | undefined;
+      runtimeQueryIds.clearMemory();
+    } catch {
+      // ignore refresh failures; callers fall back to baked-in IDs
+    }
+  };
+
+  const wrapWithOperationDeadline = <A extends unknown[], R>(
+    fn: (...args: A) => Promise<R>,
+  ): ((...args: A) => Promise<R>) => {
+    return async (...args: A): Promise<R> => {
+      if (timeoutMs <= 0 || operationSignalStorage.getStore()) {
+        return fn(...args);
+      }
+      const controller = new AbortController();
+      const timerId = setTimeout(() => {
+        controller.abort(new DOMException("Request timed out", "TimeoutError"));
+      }, timeoutMs);
+      (timerId as { unref?: () => void }).unref?.();
       try {
-        await Promise.race([
-          originalRefresh().catch(() => undefined),
-          new Promise<void>((resolve) => {
-            timerId = setTimeout(resolve, timeoutMs);
-            (timerId as { unref?: () => void }).unref?.();
-          }),
-        ]);
+        return await operationSignalStorage.run(controller.signal, () =>
+          fn(...args),
+        );
       } finally {
-        if (timerId !== undefined) clearTimeout(timerId);
+        clearTimeout(timerId);
       }
     };
+  };
+
+  for (const methodName of [
+    "getBookmarks",
+    "getLikes",
+    "getCurrentUser",
+  ] as const) {
+    const fn = target[methodName];
+    if (typeof fn === "function") {
+      target[methodName] = wrapWithOperationDeadline(fn.bind(client));
+    }
   }
+
   return client;
 }
 
@@ -354,14 +434,16 @@ export function classifySyncFailure(
   }
 
   if (typeof error === "object" && error !== null) {
-    const maybeStatus = (error as { status?: unknown }).status;
-    if (
-      typeof maybeStatus === "number" &&
-      Number.isInteger(maybeStatus) &&
-      maybeStatus >= 100 &&
-      maybeStatus <= 599
-    ) {
-      return { failureClass: `http_${maybeStatus}`, retryable: false };
+    for (const key of ["httpStatus", "status"] as const) {
+      const maybeStatus = (error as Record<string, unknown>)[key];
+      if (
+        typeof maybeStatus === "number" &&
+        Number.isInteger(maybeStatus) &&
+        maybeStatus >= 100 &&
+        maybeStatus <= 599
+      ) {
+        return { failureClass: `http_${maybeStatus}`, retryable: false };
+      }
     }
   }
 

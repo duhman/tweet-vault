@@ -97,10 +97,12 @@ export function withHttpStatus(error: any, status?: number): any {
     typeof status === "number" &&
     Number.isInteger(status) &&
     status >= 100 &&
-    status <= 599 &&
-    !("status" in error)
+    status <= 599
   ) {
-    return Object.assign(error, { status });
+    if (Object.isExtensible(error)) {
+      return Object.assign(error, { httpStatus: status });
+    }
+    return Object.assign({}, error, { httpStatus: status });
   }
   return error;
 }

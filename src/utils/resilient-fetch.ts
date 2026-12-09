@@ -141,6 +141,22 @@ function getErrorMessage(item: unknown): string {
   return "";
 }
 
+function extractHttpStatus(item: unknown): number | null {
+  if (typeof item !== "object" || item === null) return null;
+  for (const key of ["httpStatus", "status"] as const) {
+    const value = (item as Record<string, unknown>)[key];
+    if (
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 100 &&
+      value <= 599
+    ) {
+      return value;
+    }
+  }
+  return null;
+}
+
 export function isTransientNetworkError(error: unknown): boolean {
   const chain = extractErrorChain(error);
 
@@ -154,16 +170,9 @@ export function isTransientNetworkError(error: unknown): boolean {
   }
 
   for (const item of chain) {
-    if (typeof item === "object" && item !== null) {
-      const maybeStatus = (item as { status?: unknown }).status;
-      if (
-        typeof maybeStatus === "number" &&
-        Number.isInteger(maybeStatus) &&
-        maybeStatus >= 100 &&
-        maybeStatus <= 599
-      ) {
-        return RETRYABLE_STATUS_CODES.has(maybeStatus);
-      }
+    const maybeStatus = extractHttpStatus(item);
+    if (maybeStatus !== null) {
+      return RETRYABLE_STATUS_CODES.has(maybeStatus);
     }
   }
 
@@ -320,16 +329,9 @@ export function classifyErrorReason(error: unknown, timedOut = false): string {
   }
 
   for (const item of chain) {
-    if (typeof item === "object" && item !== null) {
-      const maybeStatus = (item as { status?: unknown }).status;
-      if (
-        typeof maybeStatus === "number" &&
-        Number.isInteger(maybeStatus) &&
-        maybeStatus >= 100 &&
-        maybeStatus <= 599
-      ) {
-        return `HTTP ${maybeStatus}`;
-      }
+    const maybeStatus = extractHttpStatus(item);
+    if (maybeStatus !== null) {
+      return `HTTP ${maybeStatus}`;
     }
   }
 

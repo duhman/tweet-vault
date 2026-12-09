@@ -832,22 +832,51 @@ test("classifySyncFailure marks record_sync non-retryable and classifies termina
   );
 });
 
-test("attachBodySafeFetchTimeout bounds real TwitterClient query-ID refresh after 404", async () => {
+test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets and bounds multi-ID fallbacks", async () => {
   const savedNodeEnv = process.env.NODE_ENV;
   const savedGlobalFetch = globalThis.fetch;
   delete process.env.NODE_ENV;
 
-  globalThis.fetch = ((_input: unknown, _init?: unknown) =>
-    new Promise<Response>(() => {})) as typeof fetch;
+  let discoveryClosed = false;
+  const openSockets = new Set<import("node:net").Socket>();
+  const server = createServer((req, res) => {
+    openSockets.add(req.socket);
+    req.on("close", () => {
+      openSockets.delete(req.socket);
+      if (!req.url?.includes("/Bookmarks")) {
+        discoveryClosed = true;
+      }
+    });
+    if (req.url?.includes("/Bookmarks")) {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.write("<html><body>stalled");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  globalThis.fetch = ((input: unknown, init?: RequestInit) => {
+    const raw =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : (input as Request).url;
+    const rewritten = raw.replace(/^https:\/\/x\.com/, baseUrl);
+    return savedGlobalFetch(rewritten, init);
+  }) as typeof fetch;
 
   try {
     const client = new TwitterClient({
       cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
-      timeoutMs: 20,
+      timeoutMs: 35,
     });
-    attachBodySafeFetchTimeout(client, 20, async () =>
-      new Response("not found", { status: 404 }),
-    );
+    attachBodySafeFetchTimeout(client, 35);
 
     const startedAt = Date.now();
     const res = await client.getBookmarks(1);
@@ -856,7 +885,71 @@ test("attachBodySafeFetchTimeout bounds real TwitterClient query-ID refresh afte
     assert.equal(res.success, false);
     assert.ok(
       elapsedMs < 150,
-      `expected getBookmarks with stalled refreshQueryIds to settle quickly, took ${elapsedMs}ms`,
+      `expected getBookmarks with stalled discovery to settle quickly, took ${elapsedMs}ms`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(
+      discoveryClosed,
+      true,
+      "expected aborted query-ID discovery socket to close",
+    );
+
+    // Slow fallback query IDs on both getBookmarks and getLikes must obey the single operation deadline
+    for (const op of ["bookmarks", "likes"] as const) {
+      const slowClient = new TwitterClient({
+        cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+        timeoutMs: 30,
+      });
+      (slowClient as any).getCurrentUser = async () => ({
+        success: true,
+        user: { id: "12345", username: "test", name: "Test" },
+      });
+      attachBodySafeFetchTimeout(slowClient, 30, async (_input, init) => {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 20);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+        return new Response(JSON.stringify({ errors: [{ message: "fail" }] }), {
+          status: 404,
+        });
+      });
+
+      const opStart = Date.now();
+      const opRes =
+        op === "bookmarks"
+          ? await slowClient.getBookmarks(1)
+          : await slowClient.getLikes(1);
+      const opElapsed = Date.now() - opStart;
+      assert.equal(opRes.success, false);
+      assert.ok(
+        opElapsed < 80,
+        `expected slow ${op} fallbacks to obey 30ms operation deadline, took ${opElapsed}ms`,
+      );
+    }
+
+    // Bird HTTP 500 must make a single request (no internal 3x retry) and stay non-retryable
+    let bookmark500Calls = 0;
+    const client500 = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    attachBodySafeFetchTimeout(client500, 100, async () => {
+      bookmark500Calls += 1;
+      return new Response("internal error", { status: 500 });
+    });
+    const res500 = await client500.getBookmarks(1);
+    assert.equal(res500.success, false);
+    assert.equal(bookmark500Calls, 1);
+    assert.deepEqual(
+      classifySyncFailure("twitter_bookmarks", new Error(res500.error)),
+      { failureClass: "http_500", retryable: false },
     );
   } finally {
     globalThis.fetch = savedGlobalFetch;
@@ -865,11 +958,20 @@ test("attachBodySafeFetchTimeout bounds real TwitterClient query-ID refresh afte
     } else {
       process.env.NODE_ENV = savedNodeEnv;
     }
+    for (const sock of openSockets) sock.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 
-test("upsertTweets preserves HTTP status on 412/418/500 with timeout wording and classifySyncFailure marks non-retryable", async () => {
-  for (const status of [412, 418, 500]) {
+test("upsertTweets preserves authoritative httpStatus even when response body spoofs status", async () => {
+  for (const [status, body] of [
+    [412, { message: "request timed out" }],
+    [418, { message: "request timed out" }],
+    [500, { message: "request timed out" }],
+    [500, { message: "request timed out", status: "error" }],
+    [500, { message: "request timed out", status: 503 }],
+  ] as const) {
     const sb = createClient("https://example.supabase.co", "stub-key", {
       db: { schema: "tweet_vault" },
       global: {
@@ -887,7 +989,7 @@ test("upsertTweets preserves HTTP status on 412/418/500 with timeout wording and
                 headers: { "content-type": "application/json" },
               });
             }
-            return new Response(JSON.stringify({ message: "request timed out" }), {
+            return new Response(JSON.stringify(body), {
               status,
               headers: { "content-type": "application/json" },
             });
@@ -907,7 +1009,7 @@ test("upsertTweets preserves HTTP status on 412/418/500 with timeout wording and
     }
 
     assert.ok(caught, `expected HTTP ${status} to throw`);
-    assert.equal((caught as { status?: number }).status, status);
+    assert.equal((caught as { httpStatus?: number }).httpStatus, status);
     assert.deepEqual(classifySyncFailure("upsert_tweets", caught), {
       failureClass: `http_${status}`,
       retryable: false,
@@ -915,7 +1017,7 @@ test("upsertTweets preserves HTTP status on 412/418/500 with timeout wording and
   }
 });
 
-test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, strict SYNC_RESULT schema, umask 077, secret-free", async () => {
+test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
   const info = await stat(scriptPath);
@@ -931,8 +1033,8 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, strict SYNC
   assert.doesNotMatch(content, /rm -rf.*LOCK/);
   assert.match(content, /LC_ALL=C printf '%\.3f'/);
   assert.match(content, /SYNC_OK_RE=/);
-  assert.match(content, /SYNC_FAIL_RE=/);
   assert.match(content, /SYNC_RETRYABLE_RE=/);
+  assert.match(content, /SYNC_NONRETRYABLE_RE=/);
   assert.match(content, /_build_hc_summary/);
   assert.doesNotMatch(content, /Authenticated as/);
   assert.doesNotMatch(content, /tail -c 8192 "\$RUN_LOG"/);

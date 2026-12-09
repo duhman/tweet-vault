@@ -40,8 +40,11 @@ ATTEMPT2_LOG=""
 typeset -i NETWORK_WAIT_S=0
 
 SYNC_OK_RE='^SYNC_RESULT status=ok tweets_added=[0-9]+ interactions=[0-9]+ links_inserted=[0-9]+ metadata_fetched=[0-9]+ metadata_failed=[0-9]+ tweets_embedded=[0-9]+ links_embedded=[0-9]+ embedding_failures=[0-9]+$'
-SYNC_FAIL_RE='^SYNC_RESULT status=failed stage=(init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings|record_sync) class=(econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|pg_statement_timeout|twitter_auth|http_[1-5][0-9][0-9]|other) retryable=(true|false)$'
-SYNC_RETRYABLE_RE='^SYNC_RESULT status=failed stage=(init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings) class=(econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])) retryable=true$'
+_STAGES_NON_RECORD='init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings'
+_RETRYABLE_CLASSES='econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])'
+_NONRETRYABLE_CLASSES='pg_statement_timeout|twitter_auth|other|http_(1[0-9][0-9]|2[0-9][0-9]|3[0-9][0-9]|40[0-79]|41[0-9]|42[0-8]|4[3-9][0-9]|50[015-9]|51[0-9]|52[5-9]|5[3-9][0-9])'
+SYNC_RETRYABLE_RE="^SYNC_RESULT status=failed stage=(${_STAGES_NON_RECORD}) class=(${_RETRYABLE_CLASSES}) retryable=true$"
+SYNC_NONRETRYABLE_RE="^SYNC_RESULT status=failed (stage=record_sync class=(${_RETRYABLE_CLASSES}|${_NONRETRYABLE_CLASSES})|stage=(${_STAGES_NON_RECORD}) class=(${_NONRETRYABLE_CLASSES})) retryable=false$"
 
 _cleanup() {
   rm -f "$RUN_LOG" "${RUN_LOG}.summary" "$ATTEMPT1_LOG" "$ATTEMPT2_LOG"
@@ -147,7 +150,8 @@ _build_hc_summary() {
         printf 'SYNC_RESULT status=ok\n'
       fi
     else
-      if printf '%s\n' "$sync_result" | grep -qE "$SYNC_FAIL_RE"; then
+      if printf '%s\n' "$sync_result" | grep -qE "$SYNC_RETRYABLE_RE" ||
+        printf '%s\n' "$sync_result" | grep -qE "$SYNC_NONRETRYABLE_RE"; then
         printf '%s\n' "$sync_result"
       else
         printf 'SYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n'
