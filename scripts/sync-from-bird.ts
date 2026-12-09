@@ -141,11 +141,17 @@ export function attachBodySafeFetchTimeout<T extends object>(
     fetchWithRetry?: FetchLike;
     refreshQueryIds?: () => Promise<void>;
     getBookmarks?: (...args: unknown[]) => Promise<unknown>;
+    getAllBookmarks?: (...args: unknown[]) => Promise<unknown>;
     getLikes?: (...args: unknown[]) => Promise<unknown>;
+    getAllLikes?: (...args: unknown[]) => Promise<unknown>;
     getCurrentUser?: (...args: unknown[]) => Promise<unknown>;
   };
 
-  const operationSignalStorage = new AsyncLocalStorage<AbortSignal>();
+  type OperationContext = {
+    signal?: AbortSignal;
+    nonRetryableStatus?: number;
+  };
+  const operationContextStorage = new AsyncLocalStorage<OperationContext>();
   const singleRequestFetch = createResilientFetch({
     label: "twitter-http",
     timeoutMs,
@@ -154,20 +160,35 @@ export function attachBodySafeFetchTimeout<T extends object>(
   });
 
   const boundedFetch: FetchLike = async (input, init) => {
-    const opSignal = operationSignalStorage.getStore();
-    if (!opSignal) {
+    const opContext = operationContextStorage.getStore();
+    if (!opContext) {
       return singleRequestFetch(input, init);
     }
-    if (opSignal.aborted) {
+    if (opContext.nonRetryableStatus !== undefined) {
+      throw Object.assign(new Error(`HTTP ${opContext.nonRetryableStatus}`), {
+        httpStatus: opContext.nonRetryableStatus,
+      });
+    }
+    const opSignal = opContext.signal;
+    if (opSignal?.aborted) {
       throw opSignal.reason instanceof Error
         ? opSignal.reason
         : new DOMException("Request timed out", "TimeoutError");
     }
-    const signal =
-      init?.signal && init.signal !== opSignal
+    const signal = opSignal
+      ? init?.signal && init.signal !== opSignal
         ? AbortSignal.any([opSignal, init.signal])
-        : opSignal;
-    return singleRequestFetch(input, { ...init, signal });
+        : opSignal
+      : init?.signal;
+    const response = await singleRequestFetch(input, { ...init, signal });
+    if (
+      response.status >= 400 &&
+      response.status !== 404 &&
+      !RETRYABLE_STATUS_CODES.has(response.status)
+    ) {
+      opContext.nonRetryableStatus = response.status;
+    }
+    return response;
   };
 
   target.fetchWithTimeout = boundedFetch;
@@ -183,9 +204,12 @@ export function attachBodySafeFetchTimeout<T extends object>(
     if (process.env.NODE_ENV === "test") {
       return;
     }
+    const existingContext = operationContextStorage.getStore();
+    if (existingContext?.nonRetryableStatus !== undefined) {
+      return;
+    }
     try {
-      const opSignal = operationSignalStorage.getStore();
-      if (opSignal) {
+      if (existingContext) {
         await queryIdStore.refresh(["Bookmarks", "Likes"], { force: true });
       } else if (timeoutMs > 0) {
         const controller = new AbortController();
@@ -196,8 +220,9 @@ export function attachBodySafeFetchTimeout<T extends object>(
         }, timeoutMs);
         (timerId as { unref?: () => void }).unref?.();
         try {
-          await operationSignalStorage.run(controller.signal, () =>
-            queryIdStore.refresh(["Bookmarks", "Likes"], { force: true }),
+          await operationContextStorage.run(
+            { signal: controller.signal },
+            () => queryIdStore.refresh(["Bookmarks", "Likes"], { force: true }),
           );
         } finally {
           clearTimeout(timerId);
@@ -215,27 +240,51 @@ export function attachBodySafeFetchTimeout<T extends object>(
     fn: (...args: A) => Promise<R>,
   ): ((...args: A) => Promise<R>) => {
     return async (...args: A): Promise<R> => {
-      if (timeoutMs <= 0 || operationSignalStorage.getStore()) {
+      if (operationContextStorage.getStore()) {
         return fn(...args);
       }
-      const controller = new AbortController();
-      const timerId = setTimeout(() => {
-        controller.abort(new DOMException("Request timed out", "TimeoutError"));
-      }, timeoutMs);
-      (timerId as { unref?: () => void }).unref?.();
+      const controller = timeoutMs > 0 ? new AbortController() : undefined;
+      const opContext: OperationContext = { signal: controller?.signal };
+      const timerId =
+        controller && timeoutMs > 0
+          ? setTimeout(() => {
+              controller.abort(
+                new DOMException("Request timed out", "TimeoutError"),
+              );
+            }, timeoutMs)
+          : undefined;
+      (timerId as { unref?: () => void } | undefined)?.unref?.();
       try {
-        return await operationSignalStorage.run(controller.signal, () =>
+        const result = await operationContextStorage.run(opContext, () =>
           fn(...args),
         );
+        if (
+          opContext.nonRetryableStatus !== undefined &&
+          typeof result === "object" &&
+          result !== null &&
+          (result as { success?: unknown }).success === false
+        ) {
+          const errStr = String((result as { error?: unknown }).error ?? "");
+          const expectedPrefix = `HTTP ${opContext.nonRetryableStatus}`;
+          if (!errStr.startsWith(expectedPrefix)) {
+            return {
+              ...result,
+              error: expectedPrefix,
+            };
+          }
+        }
+        return result;
       } finally {
-        clearTimeout(timerId);
+        if (timerId !== undefined) clearTimeout(timerId);
       }
     };
   };
 
   for (const methodName of [
     "getBookmarks",
+    "getAllBookmarks",
     "getLikes",
+    "getAllLikes",
     "getCurrentUser",
   ] as const) {
     const fn = target[methodName];

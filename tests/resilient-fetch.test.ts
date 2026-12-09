@@ -894,8 +894,13 @@ test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets 
       "expected aborted query-ID discovery socket to close",
     );
 
-    // Slow fallback query IDs on both getBookmarks and getLikes must obey the single operation deadline
-    for (const op of ["bookmarks", "likes"] as const) {
+    // Slow fallback query IDs on getBookmarks, getAllBookmarks, getLikes, and getAllLikes must obey the single operation deadline
+    for (const op of [
+      "bookmarks",
+      "allBookmarks",
+      "likes",
+      "allLikes",
+    ] as const) {
       const slowClient = new TwitterClient({
         cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
         timeoutMs: 30,
@@ -925,7 +930,11 @@ test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets 
       const opRes =
         op === "bookmarks"
           ? await slowClient.getBookmarks(1)
-          : await slowClient.getLikes(1);
+          : op === "allBookmarks"
+            ? await slowClient.getAllBookmarks()
+            : op === "likes"
+              ? await slowClient.getLikes(1)
+              : await slowClient.getAllLikes();
       const opElapsed = Date.now() - opStart;
       assert.equal(opRes.success, false);
       assert.ok(
@@ -933,6 +942,33 @@ test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets 
         `expected slow ${op} fallbacks to obey 30ms operation deadline, took ${opElapsed}ms`,
       );
     }
+
+    // Bird 404 followed by HTTP 500 must skip discovery, stop before a second 500, and classify as non-retryable http_500
+    let qidCalls = 0;
+    let mixed500Calls = 0;
+    const client404Then500 = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 40,
+    });
+    attachBodySafeFetchTimeout(client404Then500, 40, async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/Bookmarks")) {
+        qidCalls += 1;
+        if (qidCalls === 1) {
+          return new Response("not found", { status: 404 });
+        }
+        mixed500Calls += 1;
+        return new Response("internal error", { status: 500 });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    const res404Then500 = await client404Then500.getBookmarks(1);
+    assert.equal(res404Then500.success, false);
+    assert.equal(mixed500Calls, 1);
+    assert.deepEqual(
+      classifySyncFailure("twitter_bookmarks", new Error(res404Then500.error)),
+      { failureClass: "http_500", retryable: false },
+    );
 
     // Bird HTTP 500 must make a single request (no internal 3x retry) and stay non-retryable
     let bookmark500Calls = 0;
@@ -964,13 +1000,15 @@ test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets 
   }
 });
 
-test("upsertTweets preserves authoritative httpStatus even when response body spoofs status", async () => {
+test("upsertTweets preserves authoritative httpStatus even when response body spoofs status, code, or primitive string", async () => {
   for (const [status, body] of [
     [412, { message: "request timed out" }],
+    [412, "HTTP 503"],
     [418, { message: "request timed out" }],
     [500, { message: "request timed out" }],
     [500, { message: "request timed out", status: "error" }],
     [500, { message: "request timed out", status: 503 }],
+    [500, { code: "ECONNRESET", message: "socket reset" }],
   ] as const) {
     const sb = createClient("https://example.supabase.co", "stub-key", {
       db: { schema: "tweet_vault" },

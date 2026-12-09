@@ -141,24 +141,43 @@ function getErrorMessage(item: unknown): string {
   return "";
 }
 
-function extractHttpStatus(item: unknown): number | null {
+function extractAuthoritativeHttpStatus(item: unknown): number | null {
   if (typeof item !== "object" || item === null) return null;
-  for (const key of ["httpStatus", "status"] as const) {
-    const value = (item as Record<string, unknown>)[key];
-    if (
-      typeof value === "number" &&
-      Number.isInteger(value) &&
-      value >= 100 &&
-      value <= 599
-    ) {
-      return value;
-    }
+  const value = (item as Record<string, unknown>).httpStatus;
+  if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function extractFallbackHttpStatus(item: unknown): number | null {
+  if (typeof item !== "object" || item === null) return null;
+  const value = (item as Record<string, unknown>).status;
+  if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+  ) {
+    return value;
   }
   return null;
 }
 
 export function isTransientNetworkError(error: unknown): boolean {
   const chain = extractErrorChain(error);
+
+  for (const item of chain) {
+    const authStatus = extractAuthoritativeHttpStatus(item);
+    if (authStatus !== null) {
+      return RETRYABLE_STATUS_CODES.has(authStatus);
+    }
+  }
 
   for (const item of chain) {
     if (typeof item === "object" && item !== null) {
@@ -170,9 +189,9 @@ export function isTransientNetworkError(error: unknown): boolean {
   }
 
   for (const item of chain) {
-    const maybeStatus = extractHttpStatus(item);
-    if (maybeStatus !== null) {
-      return RETRYABLE_STATUS_CODES.has(maybeStatus);
+    const fallbackStatus = extractFallbackHttpStatus(item);
+    if (fallbackStatus !== null) {
+      return RETRYABLE_STATUS_CODES.has(fallbackStatus);
     }
   }
 
@@ -320,6 +339,13 @@ export function classifyErrorReason(error: unknown, timedOut = false): string {
 
   const chain = extractErrorChain(error);
   for (const item of chain) {
+    const authStatus = extractAuthoritativeHttpStatus(item);
+    if (authStatus !== null) {
+      return `HTTP ${authStatus}`;
+    }
+  }
+
+  for (const item of chain) {
     if (typeof item === "object" && item !== null) {
       const maybeCode = (item as { code?: unknown }).code;
       if (typeof maybeCode === "string" && TRANSIENT_ERROR_CODES.has(maybeCode)) {
@@ -329,9 +355,9 @@ export function classifyErrorReason(error: unknown, timedOut = false): string {
   }
 
   for (const item of chain) {
-    const maybeStatus = extractHttpStatus(item);
-    if (maybeStatus !== null) {
-      return `HTTP ${maybeStatus}`;
+    const fallbackStatus = extractFallbackHttpStatus(item);
+    if (fallbackStatus !== null) {
+      return `HTTP ${fallbackStatus}`;
     }
   }
 

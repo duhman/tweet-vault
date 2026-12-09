@@ -92,17 +92,19 @@ function chunk<T>(items: T[], size: number): T[][] {
 
 export function withHttpStatus(error: any, status?: number): any {
   if (
-    error &&
-    typeof error === "object" &&
+    error != null &&
     typeof status === "number" &&
     Number.isInteger(status) &&
     status >= 100 &&
     status <= 599
   ) {
-    if (Object.isExtensible(error)) {
-      return Object.assign(error, { httpStatus: status });
+    if (typeof error === "object") {
+      if (Object.isExtensible(error)) {
+        return Object.assign(error, { httpStatus: status });
+      }
+      return Object.assign({}, error, { httpStatus: status });
     }
-    return Object.assign({}, error, { httpStatus: status });
+    return { message: String(error), httpStatus: status };
   }
   return error;
 }
