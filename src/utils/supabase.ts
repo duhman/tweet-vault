@@ -463,15 +463,16 @@ function matchesMissingVaultStatsSignature(
   msg: string,
   schema: string,
 ): boolean {
-  const escapedSchema = escapeRegExp(schema.toLowerCase());
+  const trimmed = msg.trim();
+  const escapedSchema = escapeRegExp(schema);
   const qualified = `"?${escapedSchema}"?\\."?vault_stats"?`;
   const postgrestRe = new RegExp(
-    `^could not find the function ${qualified}(?:\\(\\)| without parameters)? in the schema cache\\b`,
+    `^Could not find the function ${qualified}(?:\\(\\)| without parameters)? in the schema cache\\b`,
   );
   const postgresRe = new RegExp(
     `^function ${qualified}\\(\\) does not exist\\b`,
   );
-  return postgrestRe.test(msg) || postgresRe.test(msg);
+  return postgrestRe.test(trimmed) || postgresRe.test(trimmed);
 }
 
 function isMissingVaultStatsRpcError(error: any, schema: string): boolean {
@@ -481,7 +482,7 @@ function isMissingVaultStatsRpcError(error: any, schema: string): boolean {
   const code =
     typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
   const msg =
-    typeof error.message === "string" ? error.message.trim().toLowerCase() : "";
+    typeof error.message === "string" ? error.message.trim() : "";
   if (!matchesMissingVaultStatsSignature(msg, schema)) {
     return false;
   }

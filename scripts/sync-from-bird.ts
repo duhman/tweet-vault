@@ -215,7 +215,6 @@ export function attachBodySafeFetchTimeout<T extends object>(
       return;
     }
     if (response.ok) {
-      opContext.retryableFailure = undefined;
       return;
     }
     if (response.status >= 400 && response.status !== 404) {
@@ -581,7 +580,31 @@ export async function resolveCurrentUser(
 ): Promise<CurrentUserResult> {
   const result = await client.getCurrentUser();
   if (result.success && result.user) return result;
-  const id = await sessionUserId();
+  const rawPriorDelay = (result as { retryAfterMs?: unknown }).retryAfterMs;
+  const priorDelayMs =
+    typeof rawPriorDelay === "number" && Number.isFinite(rawPriorDelay)
+      ? rawPriorDelay
+      : undefined;
+  let id: string | null;
+  try {
+    id = await sessionUserId();
+  } catch (error) {
+    if (
+      priorDelayMs !== undefined &&
+      typeof error === "object" &&
+      error !== null
+    ) {
+      const errDelay = (error as { retryAfterMs?: unknown }).retryAfterMs;
+      if (
+        typeof errDelay !== "number" ||
+        !Number.isFinite(errDelay) ||
+        errDelay < priorDelayMs
+      ) {
+        (error as { retryAfterMs?: number }).retryAfterMs = priorDelayMs;
+      }
+    }
+    throw error;
+  }
   if (!id) return result;
   const fallback = {
     success: true,

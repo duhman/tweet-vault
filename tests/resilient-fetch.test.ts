@@ -1480,6 +1480,27 @@ test("getStats propagates non-missing vault_stats RPC failures even when fallbac
           "Could not find the function public.vault_stats without parameters in the schema cache",
       },
     },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function tweet_vault.VAULT_STATS() does not exist",
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: 'function tweet_vault."VAULT_STATS"() does not exist',
+      },
+    },
+    {
+      status: 404,
+      body: {
+        code: "42883",
+        message: "function TWEET_VAULT.vault_stats() does not exist",
+      },
+    },
   ];
 
   for (const { status, body } of rpcFailureCases) {
@@ -2103,6 +2124,120 @@ test("Bird halts same-operation fallback on 404->429, preserves auth 429->404 st
   assert.deepEqual(authDelays, [2_000]);
   assert.equal(resolvedUser.success, true);
   assert.equal(resolvedUser.user?.username, "alice");
+
+  // 2b. HTTP 200 non-identity HTML must not erase an earlier 429 rate-limit status/delay
+  let htmlFallbackAttempt = 0;
+  const htmlFallbackDelays: number[] = [];
+  const htmlFallbackClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(htmlFallbackClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      htmlFallbackAttempt += 1;
+      if (htmlFallbackAttempt === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "1" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/settings/account")) {
+      return new Response("<html><body>Sign in</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const recoveredAfterHtml = await withTransientRetry(
+    async () => {
+      const resolved = await resolveCurrentUser(
+        htmlFallbackClient as any,
+        async () => null,
+      );
+      if (!resolved.success && resolved.error) {
+        const err = new Error(resolved.error);
+        const rawHttpStatus = (resolved as { httpStatus?: unknown }).httpStatus;
+        if (typeof rawHttpStatus === "number" && Number.isInteger(rawHttpStatus)) {
+          (err as { httpStatus?: number }).httpStatus = rawHttpStatus;
+        }
+        const rawRetryAfter = (resolved as { retryAfterMs?: unknown }).retryAfterMs;
+        if (typeof rawRetryAfter === "number" && Number.isFinite(rawRetryAfter)) {
+          (err as { retryAfterMs?: number }).retryAfterMs = rawRetryAfter;
+        }
+        if (isTransientNetworkError(err)) {
+          throw err;
+        }
+      }
+      return resolved;
+    },
+    {
+      label: "twitter-auth",
+      maxAttempts: 4,
+      baseDelayMs: 1_000,
+      sleep: async (ms) => {
+        htmlFallbackDelays.push(ms);
+      },
+      logger: () => {},
+    },
+  );
+  assert.equal(htmlFallbackAttempt, 2);
+  assert.deepEqual(htmlFallbackDelays, [1_000]);
+  assert.equal(recoveredAfterHtml.success, true);
+
+  // 2c. A shorter Retry-After on /home must not shorten an earlier account-lookup rate-limit delay
+  let sessionFailAttempt = 0;
+  const longerDelayDelays: number[] = [];
+  const homeShorterClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(homeShorterClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      sessionFailAttempt += 1;
+      if (sessionFailAttempt === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "1" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const recoveredAfterHome502 = await withTransientRetry(
+    () =>
+      resolveCurrentUser(homeShorterClient as any, async () => {
+        throw Object.assign(new Error("HTTP 502 from x.com/home"), {
+          httpStatus: 502,
+          retryAfterMs: 0,
+        });
+      }),
+    {
+      label: "twitter-auth",
+      maxAttempts: 4,
+      baseDelayMs: 1_000,
+      sleep: async (ms) => {
+        longerDelayDelays.push(ms);
+      },
+      logger: () => {},
+    },
+  );
+  assert.equal(sessionFailAttempt, 2);
+  assert.deepEqual(longerDelayDelays, [1_000]);
+  assert.equal(recoveredAfterHome502.success, true);
 
   // 3. Stalled Bird HTTP 500 body must latch status 500 at headers and never retry
   const openResponses: Array<{ end: () => void }> = [];
