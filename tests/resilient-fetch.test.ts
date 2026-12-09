@@ -2295,6 +2295,195 @@ test("Bird halts same-operation fallback on 404->429, preserves auth 429->404 st
   }
 });
 
+test("Bird preserves ECONNRESET across 404 fallbacks for auth and bookmarks while keeping HTTP status priority", async () => {
+  // 1. Auth ECONNRESET on primary endpoint -> 404 on remaining endpoints + /home 404 -> retries and recovers
+  let authPrimaryCalls = 0;
+  const authDelays: number[] = [];
+  const authClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(authClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      authPrimaryCalls += 1;
+      if (authPrimaryCalls === 1) {
+        throw Object.assign(
+          new TypeError("The socket connection was closed unexpectedly"),
+          { code: "ECONNRESET" },
+        );
+      }
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const runAuthAttempt = async () => {
+    const resolved = await resolveCurrentUser(authClient as any, async () => null);
+    if (
+      !resolved.success &&
+      (resolved.error ||
+        (resolved as { transportError?: unknown }).transportError !== undefined)
+    ) {
+      const rawTransportError = (resolved as { transportError?: unknown }).transportError;
+      const err =
+        rawTransportError instanceof Error
+          ? rawTransportError
+          : new Error(
+              resolved.error || "Twitter authentication failed",
+              rawTransportError !== undefined ? { cause: rawTransportError } : undefined,
+            );
+      if (isTransientNetworkError(err)) {
+        throw err;
+      }
+    }
+    return resolved;
+  };
+
+  const authRecovered = await withTransientRetry(runAuthAttempt, {
+    label: "twitter-auth",
+    maxAttempts: 4,
+    baseDelayMs: 1_000,
+    sleep: async (ms) => {
+      authDelays.push(ms);
+    },
+    logger: () => {},
+  });
+  assert.equal(authPrimaryCalls, 2);
+  assert.equal(authDelays.length, 1);
+  assert.equal(authRecovered.success, true);
+
+  // Exhausted auth ECONNRESET -> 404 classifies as retryable econnreset (never twitter_auth retryable=false)
+  const alwaysResetAuth = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(alwaysResetAuth, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      throw Object.assign(
+        new TypeError("The socket connection was closed unexpectedly"),
+        { code: "ECONNRESET" },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const resetAuthResolved = await resolveCurrentUser(alwaysResetAuth as any, async () => null);
+  const terminalAuthErr = (resetAuthResolved as { transportError?: unknown }).transportError;
+  assert.ok(terminalAuthErr);
+  assert.deepEqual(classifySyncFailure("twitter_auth", terminalAuthErr), {
+    failureClass: "econnreset",
+    retryable: true,
+  });
+
+  // 2. Bookmarks ECONNRESET on QID #1 -> 404 on fallback (including through query-ID refresh) -> recovers on retry
+  let bookmarkReqIndex = 0;
+  const bookmarkDelays: number[] = [];
+  const savedNodeEnv = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+  try {
+    const bmClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    let switchedToSecondAttempt = false;
+    attachBodySafeFetchTimeout(bmClient, 100, async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/Bookmarks")) {
+        return new Response("not found", { status: 404 });
+      }
+      bookmarkReqIndex += 1;
+      if (!switchedToSecondAttempt) {
+        if (bookmarkReqIndex % 2 === 1) {
+          throw Object.assign(
+            new TypeError("The socket connection was closed unexpectedly"),
+            { code: "ECONNRESET" },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({
+          data: { bookmark_timeline_v2: { timeline: { instructions: [] } } },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const bmRecovered = await withTransientRetry(
+      () => fetchTimeline(bmClient, "bookmark", { count: 1, fetchAll: false }),
+      {
+        label: "twitter-bookmarks",
+        maxAttempts: 4,
+        baseDelayMs: 5,
+        sleep: async (ms) => {
+          bookmarkDelays.push(ms);
+          switchedToSecondAttempt = true;
+        },
+        logger: () => {},
+      },
+    );
+    assert.equal(bookmarkDelays.length, 1);
+    assert.deepEqual(bmRecovered.tweets, []);
+
+    // 3. Priority: QID #1 ECONNRESET followed by QID #2 HTTP 500 keeps terminal 500 (non-retryable)
+    let priorityIdx = 0;
+    const priorityDelays: number[] = [];
+    const priorityClient = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    attachBodySafeFetchTimeout(priorityClient, 100, async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/Bookmarks")) {
+        return new Response("unexpected discovery", { status: 500 });
+      }
+      priorityIdx += 1;
+      if (priorityIdx === 1) {
+        throw Object.assign(
+          new TypeError("The socket connection was closed unexpectedly"),
+          { code: "ECONNRESET" },
+        );
+      }
+      return new Response("server error", { status: 500 });
+    });
+
+    let caughtPriority: unknown;
+    try {
+      await withTransientRetry(
+        () => fetchTimeline(priorityClient, "bookmark", { count: 1, fetchAll: false }),
+        {
+          label: "twitter-bookmarks",
+          maxAttempts: 4,
+          baseDelayMs: 5,
+          sleep: async (ms) => {
+            priorityDelays.push(ms);
+          },
+          logger: () => {},
+        },
+      );
+    } catch (error) {
+      caughtPriority = error;
+    }
+    assert.ok(caughtPriority);
+    assert.equal(priorityDelays.length, 0);
+    assert.equal((caughtPriority as { httpStatus?: number }).httpStatus, 500);
+    assert.deepEqual(classifySyncFailure("twitter_bookmarks", caughtPriority), {
+      failureClass: "http_500",
+      retryable: false,
+    });
+  } finally {
+    if (savedNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = savedNodeEnv;
+    }
+  }
+});
+
 test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);

@@ -199,6 +199,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
     latchTimelineStatus: boolean;
     terminalStatus?: RecordedStatus;
     retryableFailure?: RecordedStatus;
+    transientTransportError?: unknown;
     currentPageKey?: string;
     lastPageSucceeded?: boolean;
   };
@@ -330,14 +331,28 @@ export function attachBodySafeFetchTimeout<T extends object>(
       ) {
         opContext.currentPageKey = pageKey;
         opContext.lastPageSucceeded = false;
+        opContext.transientTransportError = undefined;
         startOperationBudget(opContext);
       }
     }
-    const response = await runWithDeadlineSignal(
-      clientSingleRequestFetch,
-      input,
-      init,
-    );
+    let response: Response;
+    try {
+      response = await runWithDeadlineSignal(
+        clientSingleRequestFetch,
+        input,
+        init,
+      );
+    } catch (error) {
+      if (
+        opContext &&
+        opContext.terminalStatus === undefined &&
+        opContext.transientTransportError === undefined &&
+        isTransientNetworkError(error)
+      ) {
+        opContext.transientTransportError = error;
+      }
+      throw error;
+    }
     if (
       opContext?.latchTimelineStatus &&
       pageKey !== undefined &&
@@ -416,6 +431,28 @@ export function attachBodySafeFetchTimeout<T extends object>(
     };
   };
 
+  const applyTransientTransportError = <R>(
+    result: R,
+    transportError: unknown,
+  ): R => {
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      (result as { success?: unknown }).success !== false
+    ) {
+      return result;
+    }
+    const errorMessage =
+      transportError instanceof Error
+        ? transportError.message || transportError.name
+        : String(transportError);
+    return {
+      ...result,
+      error: errorMessage,
+      transportError,
+    };
+  };
+
   const wrapWithOperationDeadline = <A extends unknown[], R>(
     fn: (...args: A) => Promise<R>,
     latchTimelineStatus: boolean,
@@ -449,6 +486,15 @@ export function attachBodySafeFetchTimeout<T extends object>(
             nestedResult,
             nestedContext.retryableFailure,
           );
+        } else if (nestedContext.transientTransportError !== undefined) {
+          if (existingContext.transientTransportError === undefined) {
+            existingContext.transientTransportError =
+              nestedContext.transientTransportError;
+          }
+          return applyTransientTransportError(
+            nestedResult,
+            nestedContext.transientTransportError,
+          );
         }
         return nestedResult;
       }
@@ -464,6 +510,12 @@ export function attachBodySafeFetchTimeout<T extends object>(
           opContext.terminalStatus ?? opContext.retryableFailure;
         if (recorded !== undefined) {
           return applyRecordedFailure(result, recorded);
+        }
+        if (opContext.transientTransportError !== undefined) {
+          return applyTransientTransportError(
+            result,
+            opContext.transientTransportError,
+          );
         }
         return result;
       } finally {
@@ -639,7 +691,11 @@ export async function fetchTimeline(
   options: Pick<CliOptions, "fetchAll" | "count" | "maxPages" | "cursor">,
 ): Promise<TimelineFetchResult> {
   const timelineClient = client as any;
-  let result: SearchResult & { httpStatus?: unknown; retryAfterMs?: unknown };
+  let result: SearchResult & {
+    httpStatus?: unknown;
+    retryAfterMs?: unknown;
+    transportError?: unknown;
+  };
 
   if (kind === "bookmark") {
     result = options.fetchAll
@@ -658,6 +714,13 @@ export async function fetchTimeline(
   }
 
   if (!result.success) {
+    if (result.transportError !== undefined) {
+      throw result.transportError instanceof Error
+        ? result.transportError
+        : new Error(result.error || `Failed to fetch ${kind} timeline`, {
+            cause: result.transportError,
+          });
+    }
     const err = new Error(result.error || `Failed to fetch ${kind} timeline`);
     if (
       typeof result.httpStatus === "number" &&
@@ -765,8 +828,23 @@ export async function main() {
         const resolved = await resolveCurrentUser(client as any, () =>
           userIdFromSession(sessionClient),
         );
-        if (!resolved.success && resolved.error) {
-          const err = new Error(resolved.error);
+        if (
+          !resolved.success &&
+          (resolved.error ||
+            (resolved as { transportError?: unknown }).transportError !==
+              undefined)
+        ) {
+          const rawTransportError = (resolved as { transportError?: unknown })
+            .transportError;
+          const err =
+            rawTransportError instanceof Error
+              ? rawTransportError
+              : new Error(
+                  resolved.error || "Twitter authentication failed",
+                  rawTransportError !== undefined
+                    ? { cause: rawTransportError }
+                    : undefined,
+                );
           const rawHttpStatus = (resolved as { httpStatus?: unknown })
             .httpStatus;
           if (
