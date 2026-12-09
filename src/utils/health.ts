@@ -65,6 +65,7 @@ function getPublicSupabaseClient(): any {
         fetch: createResilientFetch({
           label: "supabase-public",
           safePostPaths: new Set(["/rest/v1/rpc/get_recent_cron_runs"]),
+          allowedLogPaths: new Set(["/rest/v1/rpc/get_recent_cron_runs"]),
         }) as typeof fetch,
       },
     },

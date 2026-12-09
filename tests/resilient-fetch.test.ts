@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { access, constants, readFile, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import {
   DEFAULT_BASE_DELAY_MS,
@@ -16,6 +16,10 @@ import {
   withTransientRetry,
   type FetchLike,
 } from "../src/utils/resilient-fetch.js";
+import {
+  attachBodySafeFetchTimeout,
+  classifySyncFailure,
+} from "../scripts/sync-from-bird.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -49,6 +53,7 @@ test("createResilientFetch retries transient socket errors with backoff and conn
     baseFetch,
     maxAttempts: 4,
     baseDelayMs: 500,
+    allowedLogPaths: new Set(["/rest/v1/tweets"]),
     sleep: async (ms) => {
       sleepDelays.push(ms);
     },
@@ -111,7 +116,7 @@ test("createResilientFetch aborts a hung request after timeoutMs and recovers on
   assert.deepEqual(sleepDelays, [10]);
 });
 
-test("createResilientFetch enforces timeoutMs and caller abort after response headers arrive", async () => {
+test("createResilientFetch and attachBodySafeFetchTimeout enforce timeoutMs and caller abort after headers arrive", async () => {
   const openResponses: Array<{ end: () => void }> = [];
   const server = createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/plain" });
@@ -148,6 +153,14 @@ test("createResilientFetch enforces timeoutMs and caller abort after response he
     const textPromise = resAbort.text();
     setTimeout(() => callerController.abort(), 15);
     await assert.rejects(textPromise, { name: "AbortError" });
+
+    // Bird wrapper uses attachBodySafeFetchTimeout to enforce header+body deadline too
+    const fakeBirdClient: {
+      fetchWithTimeout?: (url: string, init?: RequestInit) => Promise<Response>;
+    } = {};
+    attachBodySafeFetchTimeout(fakeBirdClient, 40);
+    const birdRes = await fakeBirdClient.fetchWithTimeout!(serverUrl);
+    await assert.rejects(birdRes.text(), { name: "TimeoutError" });
   } finally {
     for (const res of openResponses) {
       res.end();
@@ -155,6 +168,64 @@ test("createResilientFetch enforces timeoutMs and caller abort after response he
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("createResilientFetch does not block timeout or retry when stream cancel() never settles", async () => {
+  // 1. Timed-out body read whose cancel() never resolves still rejects promptly
+  const stalledCancelBody = new ReadableStream({
+    pull() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      return new Promise(() => {});
+    },
+  });
+
+  const timedFetch = createResilientFetch({
+    baseFetch: async () => new Response(stalledCancelBody, { status: 200 }),
+    timeoutMs: 20,
+    maxAttempts: 1,
+    logger: () => {},
+  });
+
+  const startBody = Date.now();
+  const res = await timedFetch("https://example.supabase.co/rest/v1/tweets");
+  await assert.rejects(res.text(), { name: "TimeoutError" });
+  assert.ok(
+    Date.now() - startBody < 150,
+    "hanging cancel() must not delay body timeout rejection",
+  );
+
+  // 2. Retryable 503 response whose cancel() never resolves still retries promptly
+  let calls = 0;
+  const retryFetch = createResilientFetch({
+    baseFetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const unclosable = new ReadableStream({
+          cancel() {
+            return new Promise(() => {});
+          },
+        });
+        return new Response(unclosable, { status: 503 });
+      }
+      return new Response("ok", { status: 200 });
+    },
+    timeoutMs: 20,
+    maxAttempts: 2,
+    baseDelayMs: 5,
+    sleep: async () => {},
+    logger: () => {},
+  });
+
+  const startRetry = Date.now();
+  const recovered = await retryFetch("https://example.supabase.co/rest/v1/tweets");
+  assert.equal(recovered.status, 200);
+  assert.equal(calls, 2);
+  assert.ok(
+    Date.now() - startRetry < 150,
+    "hanging cancel() must not delay 503 retry",
+  );
 });
 
 test("createResilientFetch passes through 204 No Content without failing on null body", async () => {
@@ -169,6 +240,33 @@ test("createResilientFetch passes through 204 No Content without failing on null
   });
   assert.equal(res.status, 204);
   assert.equal(res.body, null);
+});
+
+test("createResilientFetch follows Fetch Standard signal precedence (live init.signal overrides aborted Request.signal)", async () => {
+  const abortedReqController = new AbortController();
+  abortedReqController.abort(new DOMException("Stale request signal", "AbortError"));
+  const liveInitController = new AbortController();
+
+  let seenAbortedOnTransport: boolean | undefined;
+  const baseFetch: FetchLike = async (_input, init) => {
+    seenAbortedOnTransport = init?.signal?.aborted;
+    return new Response("ok", { status: 200 });
+  };
+
+  const resilientFetch = createResilientFetch({
+    baseFetch,
+    maxAttempts: 2,
+    logger: () => {},
+  });
+
+  const req = new Request("https://example.supabase.co/rest/v1/tweets", {
+    signal: abortedReqController.signal,
+  });
+
+  const res = await resilientFetch(req, { signal: liveInitController.signal });
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "ok");
+  assert.equal(seenAbortedOnTransport, false);
 });
 
 test("createResilientFetch does not retry when caller signal (init or Request) aborts, including during Retry-After backoff", async () => {
@@ -309,7 +407,7 @@ test("createResilientFetch retries transient HTTP statuses, honors capped Retry-
   }
 });
 
-test("createResilientFetch enforces idempotent-only POST retries (skips plain INSERT, retries upsert and safePostPaths)", async () => {
+test("createResilientFetch enforces exact Prefer tokens and idempotent-only POST retries", async () => {
   const seenSyncStateConn: Array<string | null> = [];
   let plainPostCalls = 0;
 
@@ -319,7 +417,7 @@ test("createResilientFetch enforces idempotent-only POST retries (skips plain IN
     baseFetch: async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const headers = new Headers(init?.headers);
-      if (url.includes("/rest/v1/sync_state")) {
+      if (url.includes("/rest/v1/sync_state") || url.includes("/rest/v1/partial_prefer")) {
         plainPostCalls += 1;
         seenSyncStateConn.push(headers.get("connection"));
         throw new TypeError("ECONNRESET: The socket connection was closed unexpectedly.");
@@ -351,6 +449,23 @@ test("createResilientFetch enforces idempotent-only POST retries (skips plain IN
   assert.equal(plainPostCalls, 1);
   assert.deepEqual(seenSyncStateConn, ["close"]);
   assert.ok(insertRes.error, "plain insert should surface error without retrying");
+
+  // Partial Prefer header tokens MUST NOT mark ordinary POSTs retryable
+  for (const badPrefer of [
+    "x-resolution=merge-duplicates",
+    "resolution=merge-duplicates-extra",
+  ]) {
+    plainPostCalls = 0;
+    await assert.rejects(
+      resilientFetch("https://example.supabase.co/rest/v1/partial_prefer", {
+        method: "POST",
+        headers: { Prefer: badPrefer },
+        body: "{}",
+      }),
+      /ECONNRESET/,
+    );
+    assert.equal(plainPostCalls, 1, `Prefer=${badPrefer} must not retry`);
+  }
 
   // Upsert on tweets sends Prefer: resolution=merge-duplicates and DOES retry
   const upsertRes = await sb
@@ -501,7 +616,7 @@ test("createResilientFetch throws final error or returns final retryable respons
   assert.deepEqual(sleepDelays, [100, 200]);
 });
 
-test("createResilientFetch uses allowlisted logs and redacts tokens in error text, URL paths, queries, and headers", async () => {
+test("createResilientFetch uses strict allowedLogPaths and redacts arbitrary /rest/v1/ paths and tokens", async () => {
   const warnings: string[] = [];
   let calls = 0;
 
@@ -517,6 +632,7 @@ test("createResilientFetch uses allowlisted logs and redacts tokens in error tex
 
   const resilientFetch = createResilientFetch({
     label: "supabase",
+    allowedLogPaths: new Set(["/rest/v1/tweets"]),
     baseFetch,
     maxAttempts: 2,
     baseDelayMs: 10,
@@ -524,8 +640,9 @@ test("createResilientFetch uses allowlisted logs and redacts tokens in error tex
     logger: (message) => warnings.push(message),
   });
 
+  // Unlisted /rest/v1/<secret> path MUST be redacted
   await resilientFetch(
-    "https://example.supabase.co/v1/tok_secret_in_path/items?apikey=tok_secret_in_query&select=*",
+    "https://example.supabase.co/rest/v1/tok_secret_in_path?apikey=tok_secret_in_query&select=*",
     {
       method: "GET",
       headers: {
@@ -546,7 +663,7 @@ test("createResilientFetch uses allowlisted logs and redacts tokens in error tex
   assert.doesNotMatch(warnings[0], /tok_secret_in_header/);
   assert.doesNotMatch(warnings[0], /tok_secret_apikey_header/);
 
-  // Known PostgREST paths are logged cleanly without query parameters
+  // Explicitly allowlisted path is logged cleanly without query parameters
   warnings.length = 0;
   calls = 0;
   await resilientFetch(
@@ -561,7 +678,7 @@ test("createResilientFetch uses allowlisted logs and redacts tokens in error tex
   assert.doesNotMatch(warnings[0], /tok_secret_query2/);
 });
 
-test("isTransientNetworkError classifies socket, DNS, timeout, and 5xx errors and ignores auth/4xx errors even with timeout wording", () => {
+test("isTransientNetworkError uses allowlisted HTTP statuses and rejects 4xx/500 even with timeout wording", () => {
   assert.equal(
     isTransientNetworkError(
       new TypeError("ECONNRESET: The socket connection was closed unexpectedly."),
@@ -570,6 +687,10 @@ test("isTransientNetworkError classifies socket, DNS, timeout, and 5xx errors an
   );
   assert.equal(
     isTransientNetworkError(new Error("getaddrinfo ENOTFOUND x.com")),
+    true,
+  );
+  assert.equal(
+    isTransientNetworkError(new Error("HTTP 408: Request Timeout")),
     true,
   );
   assert.equal(
@@ -589,22 +710,23 @@ test("isTransientNetworkError classifies socket, DNS, timeout, and 5xx errors an
     true,
   );
 
-  assert.equal(
-    isTransientNetworkError(new Error("Could not authenticate with Twitter")),
-    false,
-  );
-  assert.equal(
-    isTransientNetworkError(new Error("Both authToken and ct0 cookies are required")),
-    false,
-  );
-  assert.equal(
-    isTransientNetworkError(new Error("HTTP 401: request timed out")),
-    false,
-  );
-  assert.equal(isTransientNetworkError(new Error("HTTP 401: Unauthorized")), false);
-  assert.equal(isTransientNetworkError(new Error("HTTP 403: Forbidden")), false);
-  assert.equal(isTransientNetworkError(new Error("HTTP 404: Not Found")), false);
-  assert.equal(isTransientNetworkError(new Error("HTTP 500: Internal Server Error")), false);
+  for (const nonRetryable of [
+    "Could not authenticate with Twitter",
+    "Both authToken and ct0 cookies are required",
+    "HTTP 401: Unauthorized",
+    "HTTP 401: request timed out",
+    "HTTP 403: Forbidden",
+    "HTTP 404: Not Found",
+    "HTTP 412: timed out",
+    "HTTP 418: request timed out",
+    "HTTP 500: Internal Server Error",
+  ]) {
+    assert.equal(
+      isTransientNetworkError(new Error(nonRetryable)),
+      false,
+      `expected non-transient for: ${nonRetryable}`,
+    );
+  }
 });
 
 test("withTransientRetry retries transient errors and fails fast on permanent auth/4xx errors", async () => {
@@ -638,6 +760,8 @@ test("withTransientRetry retries transient errors and fails fast on permanent au
     "Both authToken and ct0 cookies are required",
     "HTTP 401: Unauthorized",
     "HTTP 401: request timed out",
+    "HTTP 412: timed out",
+    "HTTP 418: request timed out",
     "HTTP 403: Forbidden",
     "HTTP 404: Not Found",
   ]) {
@@ -665,7 +789,36 @@ test("withTransientRetry retries transient errors and fails fast on permanent au
   }
 });
 
-test("scheduled-sync.sh contract: kernel lockf, deadline probe, allowlisted HC summary, umask 077, secret-free", async () => {
+test("classifySyncFailure marks record_sync non-retryable and classifies terminal sync failures", () => {
+  const econnreset = new TypeError(
+    "ECONNRESET: The socket connection was closed unexpectedly.",
+  );
+  assert.deepEqual(classifySyncFailure("record_sync", econnreset), {
+    failureClass: "econnreset",
+    retryable: false,
+  });
+  assert.deepEqual(classifySyncFailure("upsert_tweets", econnreset), {
+    failureClass: "econnreset",
+    retryable: true,
+  });
+  assert.deepEqual(
+    classifySyncFailure("twitter_bookmarks", new Error("HTTP 408: Request Timeout")),
+    { failureClass: "http_408", retryable: true },
+  );
+  assert.deepEqual(
+    classifySyncFailure(
+      "twitter_auth",
+      new Error("Could not authenticate with Twitter"),
+    ),
+    { failureClass: "twitter_auth", retryable: false },
+  );
+  assert.deepEqual(
+    classifySyncFailure("upsert_tweets", { code: "57014", message: "timeout" }),
+    { failureClass: "pg_statement_timeout", retryable: false },
+  );
+});
+
+test("scheduled-sync.sh contract: kernel lockf, bounded curl deadline, SYNC_RESULT summary, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
   const info = await stat(scriptPath);
@@ -679,7 +832,10 @@ test("scheduled-sync.sh contract: kernel lockf, deadline probe, allowlisted HC s
   assert.match(content, /lockf -s -t 0 9/);
   assert.doesNotMatch(content, /rm -rf.*LOCK/);
   assert.match(content, /deadline=\$\(\( start_s \+ max_wait \)\)/);
-  assert.match(content, /grep -v 'retrying \(/);
+  assert.match(content, /curl_timeout=\$\(\( remaining < 3 \? remaining : 3 \)\)/);
+  assert.match(content, /_extract_sync_result/);
+  assert.match(content, /\^SYNC_RESULT status=failed stage=\[a-z_\]\+ class=\[a-z0-9_\]\+ retryable=true\$/);
   assert.match(content, /_build_hc_summary/);
+  assert.doesNotMatch(content, /Authenticated as/);
   assert.doesNotMatch(content, /tail -c 8192 "\$RUN_LOG"/);
 });

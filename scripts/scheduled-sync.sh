@@ -36,6 +36,7 @@ fi
 RUN_LOG=""
 ATTEMPT1_LOG=""
 ATTEMPT2_LOG=""
+NETWORK_WAIT_S=0
 
 _cleanup() {
   rm -f "$RUN_LOG" "${RUN_LOG}.summary" "$ATTEMPT1_LOG" "$ATTEMPT2_LOG"
@@ -73,15 +74,24 @@ _wait_for_network() {
   local start_s=$SECONDS
   local deadline=$(( start_s + max_wait ))
   while true; do
-    if curl -sS -m 3 -o /dev/null "$probe_url" >/dev/null 2>&1; then
+    local remaining=$(( deadline - SECONDS ))
+    if (( remaining <= 0 )); then
+      NETWORK_WAIT_S=$(( SECONDS - start_s ))
+      echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
+      return 0
+    fi
+    local curl_timeout=$(( remaining < 3 ? remaining : 3 ))
+    if curl -sS -m "$curl_timeout" -o /dev/null "$probe_url" >/dev/null 2>&1; then
       local waited=$(( SECONDS - start_s ))
+      NETWORK_WAIT_S=$waited
       if (( waited > 0 )); then
         echo "  network ready after ${waited}s"
       fi
       return 0
     fi
-    local remaining=$(( deadline - SECONDS ))
+    remaining=$(( deadline - SECONDS ))
     if (( remaining <= 0 )); then
+      NETWORK_WAIT_S=$(( SECONDS - start_s ))
       echo "  warning: network probe did not respond within ${max_wait}s; proceeding anyway"
       return 0
     fi
@@ -89,47 +99,42 @@ _wait_for_network() {
   done
 }
 
-_is_terminal_transient_failure() {
+_extract_sync_result() {
   local log_file="$1"
-  if grep -qiE 'Could not authenticate with Twitter|Both authToken and ct0 cookies are required|(^|[^[:alnum:]_])HTTP (40[0134]|422)([^[:alnum:]_]|$)' "$log_file"; then
-    return 1
-  fi
-  grep -v 'retrying (' "$log_file" \
-    | tail -n 20 \
-    | grep -qiE 'ECONNRESET|socket connection was closed|ETIMEDOUT|TimeoutError|AbortError|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|fetch failed|HTTP 50[234]|HTTP 52[0-4]|HTTP 429'
+  grep -E '^SYNC_RESULT ' "$log_file" 2>/dev/null | tail -n 1 || true
 }
 
-_classify_failure_summary() {
-  local log_file="$1"
-  if grep -qiE 'Could not authenticate with Twitter|Both authToken and ct0 cookies are required' "$log_file"; then
-    echo "failure_class=twitter_auth"
-  elif grep -q '57014' "$log_file"; then
-    echo "failure_class=pg_statement_timeout"
-  elif grep -qiE 'ECONNRESET|socket connection was closed' "$log_file"; then
-    echo "failure_class=socket_closed"
-  elif grep -qiE 'ETIMEDOUT|TimeoutError|AbortError|timed out' "$log_file"; then
-    echo "failure_class=timeout"
-  elif grep -qiE 'ENOTFOUND|EAI_AGAIN' "$log_file"; then
-    echo "failure_class=dns_error"
-  elif grep -qiE 'HTTP 50[234]|HTTP 52[0-4]|HTTP 429' "$log_file"; then
-    echo "failure_class=upstream_http"
-  else
-    echo "failure_class=other"
-  fi
+_is_terminal_transient_failure() {
+  local sync_result
+  sync_result=$(_extract_sync_result "$1")
+  printf '%s\n' "$sync_result" | grep -qE '^SYNC_RESULT status=failed stage=[a-z_]+ class=[a-z0-9_]+ retryable=true$'
 }
 
 _build_hc_summary() {
-  local run_log="$1"
-  local failure_log="$2"
-  local exit_code="$3"
-  local out_file="$4"
+  local failure_log="$1"
+  local exit_code="$2"
+  local duration_s="$3"
+  local attempts="$4"
+  local network_wait_s="$5"
+  local out_file="$6"
+  local sync_result
+  sync_result=$(_extract_sync_result "$failure_log")
+
   {
     printf 'exit=%s\n' "$exit_code"
-    if [[ "$exit_code" -ne 0 ]]; then
-      _classify_failure_summary "$failure_log"
+    printf 'duration_s=%s\n' "$duration_s"
+    printf 'attempts=%s\n' "$attempts"
+    if [[ "$network_wait_s" -gt 0 ]]; then
+      printf 'network_wait_s=%s\n' "$network_wait_s"
     fi
-    grep -E '^(=== |Step [0-9]|  ✅ |  ⏭️  |  ❌ |  ⚠️  (supabase|supabase-public|twitter-|tweets|links|tweet_interactions)|  network ready after |  warning: network probe |🎉 Sync complete!|   Added )' "$run_log" || true
-  } | head -c 2048 > "$out_file"
+    if printf '%s\n' "$sync_result" | grep -qE '^SYNC_RESULT status=(ok|failed)( [a-z_]+=[a-z0-9_]+)+$'; then
+      printf '%s\n' "$sync_result"
+    elif [[ "$exit_code" -eq 0 ]]; then
+      printf 'SYNC_RESULT status=ok\n'
+    else
+      printf 'SYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n'
+    fi
+  } | head -c 512 > "$out_file"
 }
 
 RUN_LOG=$(mktemp)
@@ -137,20 +142,25 @@ ATTEMPT1_LOG=$(mktemp)
 ATTEMPT2_LOG=$(mktemp)
 FINAL_ATTEMPT_LOG="$ATTEMPT1_LOG"
 PROBE_URL=$(_resolve_probe_url)
+attempts=1
+total_wait_s=0
 _hc_ping "/start"
 
 {
   start_ts=$SECONDS
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') scheduled sync start ==="
   _wait_for_network "$PROBE_URL"
+  total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
   bun run sync >"$ATTEMPT1_LOG" 2>&1
   rc=$?
   cat "$ATTEMPT1_LOG"
 
   if [[ $rc -ne 0 ]] && _is_terminal_transient_failure "$ATTEMPT1_LOG"; then
+    attempts=2
     echo "=== transient failure detected (exit=$rc), waiting 15s and retrying once ==="
     sleep 15
     _wait_for_network "$PROBE_URL"
+    total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
     bun run sync >"$ATTEMPT2_LOG" 2>&1
     rc=$?
     cat "$ATTEMPT2_LOG"
@@ -170,7 +180,7 @@ if [[ -f logs/sync.log ]]; then
 fi
 
 cat "$RUN_LOG" >> logs/sync.log
-_build_hc_summary "$RUN_LOG" "$FINAL_ATTEMPT_LOG" "$rc" "${RUN_LOG}.summary"
+_build_hc_summary "$FINAL_ATTEMPT_LOG" "$rc" "$elapsed" "$attempts" "$total_wait_s" "${RUN_LOG}.summary"
 if [[ $rc -eq 0 ]]; then
   _hc_ping "" "${RUN_LOG}.summary"
 else

@@ -18,8 +18,6 @@ const IDEMPOTENT_METHODS = new Set([
 
 const NULL_BODY_STATUS_CODES = new Set([204, 205, 304]);
 
-const SAFE_LOG_PATH_PATTERN = /^\/rest\/v1\/(?:rpc\/)?[a-zA-Z0-9_]+$/;
-
 export type FetchLike = (
   input: string | URL | Request,
   init?: RequestInit,
@@ -31,6 +29,7 @@ export interface ResilientFetchOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
   safePostPaths?: ReadonlySet<string>;
+  allowedLogPaths?: ReadonlySet<string>;
   baseFetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   logger?: (message: string) => void;
@@ -86,11 +85,9 @@ const TRANSIENT_MESSAGE_SUBSTRINGS = [
   "timed out",
 ];
 
+const HTTP_STATUS_PATTERN = /\bhttp\s+([1-5]\d{2})\b/gi;
 const TRANSIENT_HTTP_MESSAGE_PATTERN =
   /\bhttp\s+(408|429|50[234]|52[0-4])\b/i;
-
-const NON_RETRYABLE_HTTP_MESSAGE_PATTERN =
-  /\bhttp\s+(?:400|401|402|403|404|405|409|410|422|500)\b/i;
 
 const PERMANENT_AUTH_SUBSTRINGS = [
   "could not authenticate with twitter",
@@ -156,16 +153,28 @@ export function isTransientNetworkError(error: unknown): boolean {
     }
   }
 
+  let sawRetryableHttpStatus = false;
   for (const item of chain) {
     const message = getErrorMessage(item);
     if (!message) continue;
     const lower = message.toLowerCase();
     if (
-      NON_RETRYABLE_HTTP_MESSAGE_PATTERN.test(message) ||
       PERMANENT_AUTH_SUBSTRINGS.some((substring) => lower.includes(substring))
     ) {
       return false;
     }
+
+    for (const match of message.matchAll(HTTP_STATUS_PATTERN)) {
+      const status = Number(match[1]);
+      if (!RETRYABLE_STATUS_CODES.has(status)) {
+        return false;
+      }
+      sawRetryableHttpStatus = true;
+    }
+  }
+
+  if (sawRetryableHttpStatus) {
+    return true;
   }
 
   for (const item of chain) {
@@ -183,10 +192,6 @@ export function isTransientNetworkError(error: unknown): boolean {
     if (
       TRANSIENT_MESSAGE_SUBSTRINGS.some((substring) => lower.includes(substring))
     ) {
-      return true;
-    }
-
-    if (TRANSIENT_HTTP_MESSAGE_PATTERN.test(message)) {
       return true;
     }
   }
@@ -210,9 +215,12 @@ function extractRawPathname(input: string | URL | Request): string {
   }
 }
 
-function describeSafeTarget(input: string | URL | Request): string {
+function describeSafeTarget(
+  input: string | URL | Request,
+  allowedLogPaths: ReadonlySet<string> | undefined,
+): string {
   const pathname = extractRawPathname(input);
-  return SAFE_LOG_PATH_PATTERN.test(pathname) ? pathname : "[path redacted]";
+  return allowedLogPaths?.has(pathname) ? pathname : "[path redacted]";
 }
 
 function extractMethod(
@@ -252,10 +260,12 @@ function isIdempotentRequest(
   const headers = new Headers(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
   );
-  const prefer = headers.get("prefer")?.toLowerCase() ?? "";
+  const preferTokens = (headers.get("prefer") ?? "")
+    .split(/[,;]/)
+    .map((token) => token.trim().toLowerCase());
   if (
-    prefer.includes("resolution=merge-duplicates") ||
-    prefer.includes("resolution=ignore-duplicates")
+    preferTokens.includes("resolution=merge-duplicates") ||
+    preferTokens.includes("resolution=ignore-duplicates")
   ) {
     return true;
   }
@@ -282,7 +292,7 @@ function parseRetryAfterMs(
   return fallbackMs;
 }
 
-function classifyErrorReason(error: unknown, timedOut: boolean): string {
+export function classifyErrorReason(error: unknown, timedOut = false): string {
   if (timedOut) return "request timeout";
 
   const chain = extractErrorChain(error);
@@ -310,11 +320,14 @@ function classifyErrorReason(error: unknown, timedOut: boolean): string {
     if (httpMatch) return `HTTP ${httpMatch[1]}`;
 
     const lower = message.toLowerCase();
-    if (lower.includes("socket connection was closed") || lower.includes("connection closed")) {
-      return "socket closed";
-    }
     if (lower.includes("econnreset") || lower.includes("connection reset")) {
       return "ECONNRESET";
+    }
+    if (
+      lower.includes("socket connection was closed") ||
+      lower.includes("connection closed")
+    ) {
+      return "socket closed";
     }
     if (lower.includes("enotfound")) return "ENOTFOUND";
     if (lower.includes("eai_again")) return "EAI_AGAIN";
@@ -324,7 +337,9 @@ function classifyErrorReason(error: unknown, timedOut: boolean): string {
     if (lower.includes("enetunreach")) return "ENETUNREACH";
     if (lower.includes("ehostunreach")) return "EHOSTUNREACH";
     if (lower.includes("econnaborted")) return "ECONNABORTED";
-    if (lower.includes("timed out") || lower.includes("timeout")) return "timeout";
+    if (lower.includes("timed out") || lower.includes("timeout")) {
+      return "timeout";
+    }
     if (lower.includes("the operation was aborted")) return "aborted";
     if (
       lower.includes("fetch failed") ||
@@ -353,31 +368,29 @@ function withConnectionClose(
   };
 }
 
-function resolveCallerSignals(
+function resolveCallerSignal(
   input: string | URL | Request,
   init?: RequestInit,
-): AbortSignal[] {
-  const signals: AbortSignal[] = [];
-  if (input instanceof Request && input.signal) {
-    signals.push(input.signal);
+): AbortSignal | undefined {
+  if (init !== undefined && "signal" in init && init.signal !== undefined) {
+    return init.signal ?? undefined;
   }
-  if (init?.signal && !signals.includes(init.signal)) {
-    signals.push(init.signal);
+  if (input instanceof Request) {
+    return input.signal ?? undefined;
   }
-  return signals;
+  return undefined;
 }
 
 async function sleepWithAbort(
   delayMs: number,
-  callerSignals: AbortSignal[],
+  callerSignal: AbortSignal | undefined,
   customSleep: ((ms: number) => Promise<void>) | undefined,
 ): Promise<void> {
-  const preAborted = callerSignals.find((signal) => signal.aborted);
-  if (preAborted) {
-    throw abortErrorFromSignal(preAborted);
+  if (callerSignal?.aborted) {
+    throw abortErrorFromSignal(callerSignal);
   }
   if (delayMs <= 0) return;
-  if (callerSignals.length === 0) {
+  if (!callerSignal) {
     await (customSleep ?? defaultSleep)(delayMs);
     return;
   }
@@ -385,21 +398,18 @@ async function sleepWithAbort(
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
-    const cleanups: Array<() => void> = [];
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       if (timerId !== undefined) clearTimeout(timerId);
-      for (const cleanup of cleanups) cleanup();
+      callerSignal.removeEventListener("abort", onAbort);
       fn();
     };
 
-    for (const signal of callerSignals) {
-      const onAbort = () => finish(() => reject(abortErrorFromSignal(signal)));
-      signal.addEventListener("abort", onAbort, { once: true });
-      cleanups.push(() => signal.removeEventListener("abort", onAbort));
-    }
+    const onAbort = () =>
+      finish(() => reject(abortErrorFromSignal(callerSignal)));
+    callerSignal.addEventListener("abort", onAbort, { once: true });
 
     if (customSleep) {
       customSleep(delayMs).then(
@@ -430,8 +440,8 @@ function wrapResponseWithBodyLifecycle(
     async pull(controller) {
       if (signal.aborted) {
         const reason = abortErrorFromSignal(signal);
-        await reader.cancel(reason).catch(() => undefined);
         finish();
+        void reader.cancel(reason).catch(() => undefined);
         controller.error(reason);
         return;
       }
@@ -456,17 +466,14 @@ function wrapResponseWithBodyLifecycle(
         controller.enqueue(result.value);
       } catch (error) {
         if (onAbort) signal.removeEventListener("abort", onAbort);
-        await reader.cancel(error).catch(() => undefined);
         finish();
+        void reader.cancel(error).catch(() => undefined);
         controller.error(error);
       }
     },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason).catch(() => undefined);
-      } finally {
-        finish();
-      }
+    cancel(reason) {
+      finish();
+      void reader.cancel(reason).catch(() => undefined);
     },
   });
 }
@@ -482,6 +489,7 @@ export function createResilientFetch(
   );
   const baseDelayMs = Math.max(0, options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS);
   const safePostPaths = options.safePostPaths;
+  const allowedLogPaths = options.allowedLogPaths;
   const baseFetch =
     options.baseFetch ??
     ((input, init) => fetch(input as Parameters<typeof fetch>[0], init));
@@ -498,8 +506,8 @@ export function createResilientFetch(
         ? 1
         : configuredMaxAttempts;
     const method = extractMethod(input, init);
-    const safeTarget = describeSafeTarget(input);
-    const callerSignals = resolveCallerSignals(input, init);
+    const safeTarget = describeSafeTarget(input, allowedLogPaths);
+    const callerSignal = resolveCallerSignal(input, init);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const shouldForceFreshSocket = attempt > 1 || !idempotent;
@@ -510,30 +518,29 @@ export function createResilientFetch(
       const controller = new AbortController();
       let timedOut = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      const listenerCleanups: Array<() => void> = [];
+      let onCallerAbort: (() => void) | undefined;
 
       const cleanup = () => {
         if (timeoutId !== undefined) {
           clearTimeout(timeoutId);
           timeoutId = undefined;
         }
-        while (listenerCleanups.length > 0) {
-          const remove = listenerCleanups.pop();
-          remove?.();
+        if (callerSignal && onCallerAbort) {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+          onCallerAbort = undefined;
         }
       };
 
-      const preAborted = callerSignals.find((signal) => signal.aborted);
-      if (preAborted) {
-        controller.abort(abortErrorFromSignal(preAborted));
+      if (callerSignal?.aborted) {
+        controller.abort(abortErrorFromSignal(callerSignal));
       } else {
         if (timeoutMs > 0) {
           timeoutId = setTimeout(() => {
             timedOut = true;
             timeoutId = undefined;
-            while (listenerCleanups.length > 0) {
-              const remove = listenerCleanups.pop();
-              remove?.();
+            if (callerSignal && onCallerAbort) {
+              callerSignal.removeEventListener("abort", onCallerAbort);
+              onCallerAbort = undefined;
             }
             controller.abort(
               new DOMException("Request timed out", "TimeoutError"),
@@ -541,15 +548,12 @@ export function createResilientFetch(
           }, timeoutMs);
         }
 
-        for (const signal of callerSignals) {
-          const onCallerAbort = () => {
+        if (callerSignal) {
+          onCallerAbort = () => {
             cleanup();
-            controller.abort(abortErrorFromSignal(signal));
+            controller.abort(abortErrorFromSignal(callerSignal));
           };
-          signal.addEventListener("abort", onCallerAbort, { once: true });
-          listenerCleanups.push(() =>
-            signal.removeEventListener("abort", onCallerAbort),
-          );
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
         }
       }
 
@@ -562,8 +566,7 @@ export function createResilientFetch(
       } catch (error) {
         cleanup();
 
-        const abortedByCaller = callerSignals.find((signal) => signal.aborted);
-        if (abortedByCaller) {
+        if (callerSignal?.aborted) {
           throw error;
         }
 
@@ -578,26 +581,25 @@ export function createResilientFetch(
         logger(
           `  ⚠️  ${label}: ${method} ${safeTarget} failed (${classifyErrorReason(error, timedOut)}), retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
         );
-        await sleepWithAbort(delayMs, callerSignals, customSleep);
+        await sleepWithAbort(delayMs, callerSignal, customSleep);
         continue;
       }
 
-      const abortedByCaller = callerSignals.find((signal) => signal.aborted);
       if (
         attempt < maxAttempts &&
         RETRYABLE_STATUS_CODES.has(response.status) &&
-        !abortedByCaller
+        !callerSignal?.aborted
       ) {
         const delayMs = parseRetryAfterMs(
           response.headers.get("retry-after"),
           baseDelayMs * 2 ** (attempt - 1),
         );
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         cleanup();
         logger(
           `  ⚠️  ${label}: ${method} ${safeTarget} returned HTTP ${response.status}, retrying (${attempt + 1}/${maxAttempts}) in ${delayMs}ms`,
         );
-        await sleepWithAbort(delayMs, callerSignals, customSleep);
+        await sleepWithAbort(delayMs, callerSignal, customSleep);
         continue;
       }
 

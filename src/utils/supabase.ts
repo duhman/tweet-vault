@@ -135,6 +135,13 @@ export function getSupabaseClient(): any {
       fetch: createResilientFetch({
         label: "supabase",
         safePostPaths: new Set(["/rest/v1/rpc/vault_stats"]),
+        allowedLogPaths: new Set([
+          "/rest/v1/tweets",
+          "/rest/v1/links",
+          "/rest/v1/tweet_interactions",
+          "/rest/v1/sync_state",
+          "/rest/v1/rpc/vault_stats",
+        ]),
       }) as typeof fetch,
     },
   });

@@ -30,8 +30,11 @@ import { getEmbeddingProviderMetadata } from "../shared/processing.js";
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   RETRYABLE_STATUS_CODES,
+  classifyErrorReason,
+  createResilientFetch,
   isTransientNetworkError,
   withTransientRetry,
+  type FetchLike,
 } from "../src/utils/resilient-fetch.js";
 import { fileURLToPath } from "url";
 
@@ -125,6 +128,21 @@ async function tryKeychain(): Promise<{ authToken: string; ct0: string } | null>
   return null;
 }
 
+export function attachBodySafeFetchTimeout<T extends object>(
+  client: T,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  baseFetch?: FetchLike,
+): T {
+  (client as { fetchWithTimeout?: FetchLike }).fetchWithTimeout =
+    createResilientFetch({
+      label: "twitter-http",
+      timeoutMs,
+      maxAttempts: 1,
+      baseFetch,
+    });
+  return client;
+}
+
 async function getClient(): Promise<TwitterClient> {
   let authToken = process.env.AUTH_TOKEN || process.env.TWITTER_AUTH_TOKEN;
   let ct0 = process.env.CT0 || process.env.TWITTER_CT0;
@@ -142,18 +160,22 @@ async function getClient(): Promise<TwitterClient> {
   }
 
   if (authToken && ct0) {
-    return new TwitterClient({
-      cookies: { authToken, ct0 },
-      timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
-    });
+    return attachBodySafeFetchTimeout(
+      new TwitterClient({
+        cookies: { authToken, ct0 },
+        timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+      }),
+    );
   }
 
   console.log("  Extracting cookies from Safari...");
   const { cookies } = await resolveCredentials({ cookieSource: "safari" });
-  return new TwitterClient({
-    cookies,
-    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
-  });
+  return attachBodySafeFetchTimeout(
+    new TwitterClient({
+      cookies,
+      timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+    }),
+  );
 }
 
 type CurrentUserResult = {
@@ -260,6 +282,61 @@ async function fetchTimeline(
   };
 }
 
+export type SyncStage =
+  | "twitter_auth"
+  | "twitter_bookmarks"
+  | "twitter_likes"
+  | "upsert_tweets"
+  | "upsert_interactions"
+  | "extract_links"
+  | "fetch_metadata"
+  | "embeddings"
+  | "record_sync";
+
+export function classifySyncFailure(
+  stage: SyncStage,
+  error: unknown,
+): { failureClass: string; retryable: boolean } {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "57014"
+  ) {
+    return { failureClass: "pg_statement_timeout", retryable: false };
+  }
+
+  const message =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : String(error).toLowerCase();
+  if (
+    message.includes("could not authenticate with twitter") ||
+    message.includes("both authtoken and ct0 cookies are required")
+  ) {
+    return { failureClass: "twitter_auth", retryable: false };
+  }
+
+  if (isTransientNetworkError(error)) {
+    const rawReason = classifyErrorReason(error, false);
+    const failureClass =
+      rawReason
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_|_$/g, "") || "transient_error";
+    return {
+      failureClass,
+      retryable: stage !== "record_sync",
+    };
+  }
+
+  const httpMatch = /\bhttp\s+([1-5]\d{2})\b/i.exec(message);
+  if (httpMatch) {
+    return { failureClass: `http_${httpMatch[1]}`, retryable: false };
+  }
+
+  return { failureClass: "other", retryable: false };
+}
+
 export async function main() {
   const options = parseOptions(process.argv.slice(2));
 
@@ -296,6 +373,13 @@ export async function main() {
     if (error instanceof Error) {
       console.error(`\n     Error: ${error.message}`);
     }
+    const { failureClass, retryable } = classifySyncFailure(
+      "twitter_auth",
+      error,
+    );
+    console.log(
+      `SYNC_RESULT status=failed stage=twitter_auth class=${failureClass} retryable=${retryable}`,
+    );
     process.exit(1);
   }
 
@@ -303,163 +387,201 @@ export async function main() {
   const includeLikes = !options.bookmarksOnly;
 
   const timelineResults: TimelineFetchResult[] = [];
+  let currentStage: SyncStage = "twitter_bookmarks";
 
-  console.log("Step 1/5: Fetching timelines from Twitter...");
-  if (includeBookmarks) {
-    const bookmarkResult = await withTransientRetry(
-      () => fetchTimeline(client, "bookmark", options),
-      { label: "twitter-bookmarks" },
-    );
-    timelineResults.push(bookmarkResult);
-    console.log(
-      `  ✅ Bookmarks fetched: ${bookmarkResult.tweets.length}${bookmarkResult.nextCursor ? " (next cursor available)" : ""}`,
-    );
-  }
-  if (includeLikes) {
-    const likesResult = await withTransientRetry(
-      () => fetchTimeline(client, "like", options),
-      { label: "twitter-likes" },
-    );
-    timelineResults.push(likesResult);
-    console.log(
-      `  ✅ Likes fetched: ${likesResult.tweets.length}${likesResult.nextCursor ? " (next cursor available)" : ""}`,
-    );
-  }
-  console.log();
-
-  const allTweets = timelineResults.flatMap((result) => result.tweets);
-  if (allTweets.length === 0) {
-    console.log("No tweets found from selected timelines. Exiting.");
-    return;
-  }
-
-  const byId = new Map<string, TweetData>();
-  for (const tweet of allTweets) {
-    byId.set(tweet.id, tweet);
-  }
-
-  const transformed = [...byId.values()].map(toExportedTweet);
-
-  console.log("Step 2/5: Upserting canonical tweets + interactions...");
-  const { tweets, added, skipped } = await processTweets(transformed);
-
-  const bookmarks = timelineResults.find((result) => result.kind === "bookmark");
-  const likes = timelineResults.find((result) => result.kind === "like");
-
-  const bookmarkInteractions = (bookmarks?.tweets ?? []).map((tweet) => ({
-    tweet_id: tweet.id,
-    interaction_type: "bookmark" as const,
-    interaction_at: tweet.createdAt,
-    source: "bird/bookmarks",
-    metadata: { cursor: bookmarks?.nextCursor ?? null },
-  }));
-
-  const likeInteractions = (likes?.tweets ?? []).map((tweet) => ({
-    tweet_id: tweet.id,
-    interaction_type: "like" as const,
-    interaction_at: tweet.createdAt,
-    source: "bird/likes",
-    metadata: { cursor: likes?.nextCursor ?? null },
-  }));
-
-  const interactionResult = await upsertTweetInteractions([
-    ...bookmarkInteractions,
-    ...likeInteractions,
-  ]);
-
-  console.log(`  ✅ Canonical tweets added: ${added}`);
-  console.log(`  ⏭️  Tweets updated/skipped: ${skipped}`);
-  console.log(
-    `  ✅ Interactions inserted: ${interactionResult.inserted}, updated: ${interactionResult.updated}\n`,
-  );
-
-  console.log("Step 3/5: Extracting links not stored yet...");
-  const linkResult = await extractLinksFromTweets(tweets);
-  console.log(`  ✅ Links inserted: ${linkResult.inserted}`);
-  console.log(`  ⏭️  Links skipped: ${linkResult.skipped}\n`);
-
-  let metadataResult = { processed: 0, failed: 0 };
-  if (!options.skipMetadata) {
-    console.log("Step 4/5: Fetching link metadata...");
-    metadataResult = await fetchAllLinkMetadata(5, 50);
-    console.log(`  ✅ Metadata fetched: ${metadataResult.processed}`);
-    console.log(`  ❌ Metadata failed: ${metadataResult.failed}\n`);
-  } else {
-    console.log("Step 4/5: Skipped metadata fetching (--skip-metadata)\n");
-  }
-
-  let embeddingResult = {
-    tweets: { processed: 0, failed: 0 },
-    links: { processed: 0, failed: 0 },
-  };
-  const embeddingProvider = options.skipEmbeddings
-    ? null
-    : getEmbeddingProvider();
-  if (!options.skipEmbeddings) {
-    console.log("Step 5/5: Generating embeddings...");
-    embeddingResult = await processAllEmbeddings({
-      concurrency: 3,
-      maxRounds: options.embedRounds,
-      embedBatchSize: 15,
-      batchSize: 60,
-    });
-    console.log(`  ✅ Tweets embedded: ${embeddingResult.tweets.processed}`);
-    console.log(`  ✅ Links embedded: ${embeddingResult.links.processed}`);
-    if (embeddingResult.tweets.failed || embeddingResult.links.failed) {
+  try {
+    console.log("Step 1/5: Fetching timelines from Twitter...");
+    if (includeBookmarks) {
+      currentStage = "twitter_bookmarks";
+      const bookmarkResult = await withTransientRetry(
+        () => fetchTimeline(client, "bookmark", options),
+        { label: "twitter-bookmarks" },
+      );
+      timelineResults.push(bookmarkResult);
       console.log(
-        `  ❌ Embedding failures: ${embeddingResult.tweets.failed} tweets, ${embeddingResult.links.failed} links`,
+        `  ✅ Bookmarks fetched: ${bookmarkResult.tweets.length}${bookmarkResult.nextCursor ? " (next cursor available)" : ""}`,
       );
     }
-  } else {
-    console.log("Step 5/5: Skipped embeddings (--skip-embeddings)");
+    if (includeLikes) {
+      currentStage = "twitter_likes";
+      const likesResult = await withTransientRetry(
+        () => fetchTimeline(client, "like", options),
+        { label: "twitter-likes" },
+      );
+      timelineResults.push(likesResult);
+      console.log(
+        `  ✅ Likes fetched: ${likesResult.tweets.length}${likesResult.nextCursor ? " (next cursor available)" : ""}`,
+      );
+    }
+    console.log();
+
+    const allTweets = timelineResults.flatMap((result) => result.tweets);
+    if (allTweets.length === 0) {
+      console.log("No tweets found from selected timelines. Exiting.");
+      console.log(
+        "SYNC_RESULT status=ok tweets_added=0 interactions=0 links_inserted=0 metadata_fetched=0 metadata_failed=0 tweets_embedded=0 links_embedded=0 embedding_failures=0",
+      );
+      return;
+    }
+
+    const byId = new Map<string, TweetData>();
+    for (const tweet of allTweets) {
+      byId.set(tweet.id, tweet);
+    }
+
+    const transformed = [...byId.values()].map(toExportedTweet);
+
+    console.log("Step 2/5: Upserting canonical tweets + interactions...");
+    currentStage = "upsert_tweets";
+    const { tweets, added, skipped } = await processTweets(transformed);
+
+    const bookmarks = timelineResults.find(
+      (result) => result.kind === "bookmark",
+    );
+    const likes = timelineResults.find((result) => result.kind === "like");
+
+    const bookmarkInteractions = (bookmarks?.tweets ?? []).map((tweet) => ({
+      tweet_id: tweet.id,
+      interaction_type: "bookmark" as const,
+      interaction_at: tweet.createdAt,
+      source: "bird/bookmarks",
+      metadata: { cursor: bookmarks?.nextCursor ?? null },
+    }));
+
+    const likeInteractions = (likes?.tweets ?? []).map((tweet) => ({
+      tweet_id: tweet.id,
+      interaction_type: "like" as const,
+      interaction_at: tweet.createdAt,
+      source: "bird/likes",
+      metadata: { cursor: likes?.nextCursor ?? null },
+    }));
+
+    currentStage = "upsert_interactions";
+    const interactionResult = await upsertTweetInteractions([
+      ...bookmarkInteractions,
+      ...likeInteractions,
+    ]);
+
+    console.log(`  ✅ Canonical tweets added: ${added}`);
+    console.log(`  ⏭️  Tweets updated/skipped: ${skipped}`);
+    console.log(
+      `  ✅ Interactions inserted: ${interactionResult.inserted}, updated: ${interactionResult.updated}\n`,
+    );
+
+    console.log("Step 3/5: Extracting links not stored yet...");
+    currentStage = "extract_links";
+    const linkResult = await extractLinksFromTweets(tweets);
+    console.log(`  ✅ Links inserted: ${linkResult.inserted}`);
+    console.log(`  ⏭️  Links skipped: ${linkResult.skipped}\n`);
+
+    let metadataResult = { processed: 0, failed: 0 };
+    if (!options.skipMetadata) {
+      console.log("Step 4/5: Fetching link metadata...");
+      currentStage = "fetch_metadata";
+      metadataResult = await fetchAllLinkMetadata(5, 50);
+      console.log(`  ✅ Metadata fetched: ${metadataResult.processed}`);
+      console.log(`  ❌ Metadata failed: ${metadataResult.failed}\n`);
+    } else {
+      console.log("Step 4/5: Skipped metadata fetching (--skip-metadata)\n");
+    }
+
+    let embeddingResult = {
+      tweets: { processed: 0, failed: 0 },
+      links: { processed: 0, failed: 0 },
+    };
+    const embeddingProvider = options.skipEmbeddings
+      ? null
+      : getEmbeddingProvider();
+    if (!options.skipEmbeddings) {
+      console.log("Step 5/5: Generating embeddings...");
+      currentStage = "embeddings";
+      embeddingResult = await processAllEmbeddings({
+        concurrency: 3,
+        maxRounds: options.embedRounds,
+        embedBatchSize: 15,
+        batchSize: 60,
+      });
+      console.log(`  ✅ Tweets embedded: ${embeddingResult.tweets.processed}`);
+      console.log(`  ✅ Links embedded: ${embeddingResult.links.processed}`);
+      if (embeddingResult.tweets.failed || embeddingResult.links.failed) {
+        console.log(
+          `  ❌ Embedding failures: ${embeddingResult.tweets.failed} tweets, ${embeddingResult.links.failed} links`,
+        );
+      }
+    } else {
+      console.log("Step 5/5: Skipped embeddings (--skip-embeddings)");
+    }
+
+    currentStage = "record_sync";
+    await recordSync({
+      last_sync_at: new Date().toISOString(),
+      tweets_added: added,
+      links_processed: linkResult.inserted,
+      embeddings_generated:
+        embeddingResult.tweets.processed + embeddingResult.links.processed,
+      sync_type: "bird",
+      metadata: {
+        function_name: "sync-from-bird",
+        schema: process.env.SUPABASE_SCHEMA || "tweet_vault",
+        embedding: embeddingProvider
+          ? getEmbeddingProviderMetadata(embeddingProvider.name)
+          : null,
+        provider: embeddingProvider?.name ?? "not-run",
+        fetched_count: allTweets.length,
+        fetched_total: allTweets.length,
+        fetched_bookmarks: bookmarks?.tweets.length ?? 0,
+        fetched_likes: likes?.tweets.length ?? 0,
+        next_bookmark_cursor: bookmarks?.nextCursor ?? null,
+        next_likes_cursor: likes?.nextCursor ?? null,
+        fetch_mode: options.fetchAll ? "all" : `count:${options.count}`,
+        max_pages: options.maxPages ?? null,
+        interactions_inserted: interactionResult.inserted,
+        interactions_updated: interactionResult.updated,
+        metadata_processed: metadataResult.processed,
+        metadata_failed: metadataResult.failed,
+        tweets_embedded: embeddingResult.tweets.processed,
+        links_embedded: embeddingResult.links.processed,
+        errors_count:
+          metadataResult.failed +
+          embeddingResult.tweets.failed +
+          embeddingResult.links.failed,
+      },
+    });
+
+    const totalInteractions =
+      bookmarkInteractions.length + likeInteractions.length;
+    console.log("\n🎉 Sync complete!");
+    console.log(
+      `   Added ${added} tweets, processed ${totalInteractions} interactions`,
+    );
+    console.log(
+      `SYNC_RESULT status=ok tweets_added=${added} interactions=${totalInteractions} links_inserted=${linkResult.inserted} metadata_fetched=${metadataResult.processed} metadata_failed=${metadataResult.failed} tweets_embedded=${embeddingResult.tweets.processed} links_embedded=${embeddingResult.links.processed} embedding_failures=${embeddingResult.tweets.failed + embeddingResult.links.failed}`,
+    );
+  } catch (error) {
+    const { failureClass, retryable } = classifySyncFailure(
+      currentStage,
+      error,
+    );
+    console.error("Fatal error:", error);
+    console.log(
+      `SYNC_RESULT status=failed stage=${currentStage} class=${failureClass} retryable=${retryable}`,
+    );
+    process.exit(1);
   }
-
-  await recordSync({
-    last_sync_at: new Date().toISOString(),
-    tweets_added: added,
-    links_processed: linkResult.inserted,
-    embeddings_generated:
-      embeddingResult.tweets.processed + embeddingResult.links.processed,
-    sync_type: "bird",
-    metadata: {
-      function_name: "sync-from-bird",
-      schema: process.env.SUPABASE_SCHEMA || "tweet_vault",
-      embedding: embeddingProvider
-        ? getEmbeddingProviderMetadata(embeddingProvider.name)
-        : null,
-      provider: embeddingProvider?.name ?? "not-run",
-      fetched_count: allTweets.length,
-      fetched_total: allTweets.length,
-      fetched_bookmarks: bookmarks?.tweets.length ?? 0,
-      fetched_likes: likes?.tweets.length ?? 0,
-      next_bookmark_cursor: bookmarks?.nextCursor ?? null,
-      next_likes_cursor: likes?.nextCursor ?? null,
-      fetch_mode: options.fetchAll ? "all" : `count:${options.count}`,
-      max_pages: options.maxPages ?? null,
-      interactions_inserted: interactionResult.inserted,
-      interactions_updated: interactionResult.updated,
-      metadata_processed: metadataResult.processed,
-      metadata_failed: metadataResult.failed,
-      tweets_embedded: embeddingResult.tweets.processed,
-      links_embedded: embeddingResult.links.processed,
-      errors_count:
-        metadataResult.failed +
-        embeddingResult.tweets.failed +
-        embeddingResult.links.failed,
-    },
-  });
-
-  console.log("\n🎉 Sync complete!");
-  console.log(
-    `   Added ${added} tweets, processed ${bookmarkInteractions.length + likeInteractions.length} interactions`,
-  );
 }
 
 const isDirectExecution = process.argv[1] === fileURLToPath(import.meta.url);
 
 if (isDirectExecution) {
   main().catch((error) => {
+    const { failureClass, retryable } = classifySyncFailure(
+      "twitter_auth",
+      error,
+    );
     console.error("Fatal error:", error);
+    console.log(
+      `SYNC_RESULT status=failed stage=init class=${failureClass} retryable=${retryable}`,
+    );
     process.exit(1);
   });
 }
