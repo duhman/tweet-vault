@@ -159,15 +159,10 @@ export function attachBodySafeFetchTimeout<T extends object>(
     baseFetch,
   });
 
-  const boundedFetch: FetchLike = async (input, init) => {
+  const deadlineFetch: FetchLike = async (input, init) => {
     const opContext = operationContextStorage.getStore();
     if (!opContext) {
       return singleRequestFetch(input, init);
-    }
-    if (opContext.nonRetryableStatus !== undefined) {
-      throw Object.assign(new Error(`HTTP ${opContext.nonRetryableStatus}`), {
-        httpStatus: opContext.nonRetryableStatus,
-      });
     }
     const opSignal = opContext.signal;
     if (opSignal?.aborted) {
@@ -180,8 +175,19 @@ export function attachBodySafeFetchTimeout<T extends object>(
         ? AbortSignal.any([opSignal, init.signal])
         : opSignal
       : init?.signal;
-    const response = await singleRequestFetch(input, { ...init, signal });
+    return singleRequestFetch(input, { ...init, signal });
+  };
+
+  const timelineFetch: FetchLike = async (input, init) => {
+    const opContext = operationContextStorage.getStore();
+    if (opContext?.nonRetryableStatus !== undefined) {
+      throw Object.assign(new Error(`HTTP ${opContext.nonRetryableStatus}`), {
+        httpStatus: opContext.nonRetryableStatus,
+      });
+    }
+    const response = await deadlineFetch(input, init);
     if (
+      opContext &&
       response.status >= 400 &&
       response.status !== 404 &&
       !RETRYABLE_STATUS_CODES.has(response.status)
@@ -191,13 +197,13 @@ export function attachBodySafeFetchTimeout<T extends object>(
     return response;
   };
 
-  target.fetchWithTimeout = boundedFetch;
+  target.fetchWithTimeout = timelineFetch;
   if (typeof target.fetchWithRetry === "function") {
-    target.fetchWithRetry = boundedFetch;
+    target.fetchWithRetry = timelineFetch;
   }
 
   const queryIdStore = createRuntimeQueryIdStore({
-    fetchImpl: boundedFetch as typeof fetch,
+    fetchImpl: deadlineFetch as typeof fetch,
   });
 
   target.refreshQueryIds = async () => {

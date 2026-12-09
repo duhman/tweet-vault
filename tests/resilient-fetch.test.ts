@@ -987,6 +987,44 @@ test("attachBodySafeFetchTimeout aborts stalled Bird query-ID discovery sockets 
       classifySyncFailure("twitter_bookmarks", new Error(res500.error)),
       { failureClass: "http_500", retryable: false },
     );
+
+    // Discovery HTTP 403 must not set nonRetryableStatus or block fallback timeline recovery
+    let sawDiscovery = false;
+    let discovery403Calls = 0;
+    let timelineAfterDiscoveryCalls = 0;
+    const clientDiscovery403 = new TwitterClient({
+      cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+      timeoutMs: 100,
+    });
+    attachBodySafeFetchTimeout(clientDiscovery403, 100, async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/Bookmarks")) {
+        if (!sawDiscovery) {
+          return new Response("not found", { status: 404 });
+        }
+        timelineAfterDiscoveryCalls += 1;
+        return new Response(
+          JSON.stringify({
+            data: {
+              bookmark_timeline_v2: {
+                timeline: { instructions: [] },
+              },
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      sawDiscovery = true;
+      discovery403Calls += 1;
+      return new Response("forbidden", { status: 403 });
+    });
+    const resDiscovery403 = await clientDiscovery403.getBookmarks(1);
+    assert.equal(resDiscovery403.success, true);
+    assert.ok(discovery403Calls >= 1);
+    assert.equal(timelineAfterDiscoveryCalls, 1);
   } finally {
     globalThis.fetch = savedGlobalFetch;
     if (savedNodeEnv === undefined) {
@@ -1052,6 +1090,70 @@ test("upsertTweets preserves authoritative httpStatus even when response body sp
       failureClass: `http_${status}`,
       retryable: false,
     });
+  }
+});
+
+test("upsertTweets throws and classifies by HTTP status even when error JSON body is falsy", async () => {
+  for (const [status, retryable] of [
+    [503, true],
+    [412, false],
+  ] as const) {
+    for (const body of [null, false, 0, ""] as const) {
+      for (const failOn of ["POST", "GET"] as const) {
+        const sb = createClient("https://example.supabase.co", "stub-key", {
+          db: { schema: "tweet_vault" },
+          global: {
+            fetch: createResilientFetch({
+              label: "supabase",
+              maxAttempts: 2,
+              baseDelayMs: 1,
+              sleep: async () => {},
+              logger: () => {},
+              baseFetch: async (input, init) => {
+                const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                const method = (init?.method ?? "GET").toUpperCase();
+                if (method === "GET" && url.includes("select=tweet_id")) {
+                  if (failOn === "GET") {
+                    return new Response(JSON.stringify(body), {
+                      status,
+                      headers: { "content-type": "application/json" },
+                    });
+                  }
+                  return new Response(JSON.stringify([]), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  });
+                }
+                return new Response(JSON.stringify(body), {
+                  status,
+                  headers: { "content-type": "application/json" },
+                });
+              },
+            }) as typeof fetch,
+          },
+        });
+
+        let caught: unknown;
+        try {
+          await upsertTweets(
+            [{ tweet_id: "1", author_username: "alice", content: "hello" }],
+            sb as any,
+          );
+        } catch (error) {
+          caught = error;
+        }
+
+        assert.ok(
+          caught,
+          `expected ${failOn} HTTP ${status} with JSON ${JSON.stringify(body)} to throw`,
+        );
+        assert.equal((caught as { httpStatus?: number }).httpStatus, status);
+        assert.deepEqual(classifySyncFailure("upsert_tweets", caught), {
+          failureClass: `http_${status}`,
+          retryable,
+        });
+      }
+    }
   }
 });
 
