@@ -72,8 +72,12 @@ function getPublicSupabaseClient(): any {
   );
 }
 
-async function countRows(table: string, applyFilter: (builder: any) => any): Promise<number> {
-  const base = getSupabaseClient().from(table).select("*", {
+async function countRows(
+  table: string,
+  applyFilter: (builder: any) => any,
+  supabase = getSupabaseClient(),
+): Promise<number> {
+  const base = supabase.from(table).select("*", {
     count: "exact",
     head: true,
   });
@@ -87,12 +91,14 @@ export async function getVaultHealth(options: {
   includeCron?: boolean;
   recentSyncLimit?: number;
   cronSinceHours?: number;
+  supabaseClient?: any;
+  publicSupabaseClient?: any;
 } = {}): Promise<VaultHealth> {
   const includeCron = options.includeCron ?? true;
   const recentSyncLimit = Math.max(1, options.recentSyncLimit ?? 5);
   const cronSinceHours = Math.max(1, options.cronSinceHours ?? 168);
   const schema = process.env.SUPABASE_SCHEMA || "tweet_vault";
-  const supabase = getSupabaseClient();
+  const supabase = options.supabaseClient ?? getSupabaseClient();
   const warnings: string[] = [];
 
   const [
@@ -104,14 +110,14 @@ export async function getVaultHealth(options: {
     linksWithFetchError,
     recentSyncResult,
   ] = await Promise.all([
-    getStats(),
-    countRows("tweets", (query) => query.is("embedding", null)),
-    countRows("links", (query) => query.is("title", null)),
-    countRows("links", (query) => query.is("embedding", null)),
+    getStats(supabase),
+    countRows("tweets", (query) => query.is("embedding", null), supabase),
+    countRows("links", (query) => query.is("title", null), supabase),
+    countRows("links", (query) => query.is("embedding", null), supabase),
     countRows("links", (query) =>
       query.not("title", "is", null).is("embedding", null),
-    ),
-    countRows("links", (query) => query.not("fetch_error", "is", null)),
+    supabase),
+    countRows("links", (query) => query.not("fetch_error", "is", null), supabase),
     supabase
       .from("sync_state")
       .select(
@@ -131,14 +137,23 @@ export async function getVaultHealth(options: {
     const since = new Date(
       Date.now() - cronSinceHours * 60 * 60 * 1000,
     ).toISOString();
-    const { data, error } = await getPublicSupabaseClient().rpc(
-      "get_recent_cron_runs",
-      { since_time: since },
-    );
-    if (error) {
-      warnings.push(`cron_status_unavailable:${error.message}`);
+    const publicSupabase =
+      options.publicSupabaseClient ?? getPublicSupabaseClient();
+    const cronResult = await publicSupabase.rpc("get_recent_cron_runs", {
+      since_time: since,
+    });
+    const cronError = extractSupabaseError(cronResult);
+    if (cronError) {
+      const detail =
+        typeof cronError.message === "string" &&
+        cronError.message.trim().length > 0
+          ? cronError.message
+          : typeof cronError.httpStatus === "number"
+            ? `HTTP ${cronError.httpStatus}`
+            : String(cronError);
+      warnings.push(`cron_status_unavailable:${detail}`);
     } else {
-      cronJobs = data ?? [];
+      cronJobs = cronResult.data ?? [];
     }
   }
 

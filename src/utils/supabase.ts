@@ -455,10 +455,12 @@ function rowsToTopList(rows: Array<{ value: string | null }>): string[] {
   return rows.filter((row) => row.value).map((row) => row.value as string);
 }
 
-export async function getStats(): Promise<TweetVaultStats> {
-  const supabase = getSupabaseClient();
+export async function getStats(client?: any): Promise<TweetVaultStats> {
+  const supabase = client ?? getSupabaseClient();
 
-  const { data: rpcStats, error: rpcError } = await supabase.rpc("vault_stats");
+  const rpcResult = await supabase.rpc("vault_stats");
+  const rpcError = extractSupabaseError(rpcResult);
+  const rpcStats = rpcResult.data;
   if (!rpcError && rpcStats) {
     const topAuthors = Array.isArray(rpcStats.top_authors)
       ? rpcStats.top_authors
@@ -486,30 +488,44 @@ export async function getStats(): Promise<TweetVaultStats> {
   }
 
   // Fallback for pre-migration environments.
-  const { count: totalTweets } = await supabase
+  const totalTweetsResult = await supabase
     .from("tweets")
     .select("*", { count: "exact", head: true });
+  const totalTweetsError = extractSupabaseError(totalTweetsResult);
+  if (totalTweetsError) throw totalTweetsError;
 
-  const { count: totalLinks } = await supabase
+  const totalLinksResult = await supabase
     .from("links")
     .select("*", { count: "exact", head: true });
+  const totalLinksError = extractSupabaseError(totalLinksResult);
+  if (totalLinksError) throw totalLinksError;
 
-  const { count: tweetsWithEmbeddings } = await supabase
+  const tweetsWithEmbeddingsResult = await supabase
     .from("tweets")
     .select("*", { count: "exact", head: true })
     .not("embedding", "is", null);
+  const tweetsWithEmbeddingsError = extractSupabaseError(
+    tweetsWithEmbeddingsResult,
+  );
+  if (tweetsWithEmbeddingsError) throw tweetsWithEmbeddingsError;
 
-  const { count: linksWithEmbeddings } = await supabase
+  const linksWithEmbeddingsResult = await supabase
     .from("links")
     .select("*", { count: "exact", head: true })
     .not("embedding", "is", null);
+  const linksWithEmbeddingsError = extractSupabaseError(
+    linksWithEmbeddingsResult,
+  );
+  if (linksWithEmbeddingsError) throw linksWithEmbeddingsError;
 
-  const { data: authorData } = await supabase
+  const authorDataResult = await supabase
     .from("tweets")
     .select("author_username");
+  const authorDataError = extractSupabaseError(authorDataResult);
+  if (authorDataError) throw authorDataError;
 
   const authorCounts: Record<string, number> = {};
-  (authorData ?? []).forEach((t: any) => {
+  (authorDataResult.data ?? []).forEach((t: any) => {
     if (t.author_username) {
       authorCounts[t.author_username] = (authorCounts[t.author_username] || 0) + 1;
     }
@@ -519,31 +535,35 @@ export async function getStats(): Promise<TweetVaultStats> {
     .slice(0, 10)
     .map(([author]) => author);
 
-  const { data: domainData } = await supabase
+  const domainDataResult = await supabase
     .from("links")
     .select("domain")
     .not("domain", "is", null);
+  const domainDataError = extractSupabaseError(domainDataResult);
+  if (domainDataError) throw domainDataError;
 
   const topDomains = rowsToTopList(
-    (domainData ?? []).map((item: { domain: string | null }) => ({
+    (domainDataResult.data ?? []).map((item: { domain: string | null }) => ({
       value: item.domain,
     })),
   ).slice(0, 10);
 
-  const { data: syncData } = await supabase
+  const syncDataResult = await supabase
     .from("sync_state")
     .select("last_sync_at")
     .order("last_sync_at", { ascending: false })
     .limit(1);
+  const syncDataError = extractSupabaseError(syncDataResult);
+  if (syncDataError) throw syncDataError;
 
   return {
-    total_tweets: totalTweets ?? 0,
-    total_links: totalLinks ?? 0,
-    tweets_with_embeddings: tweetsWithEmbeddings ?? 0,
-    links_with_embeddings: linksWithEmbeddings ?? 0,
+    total_tweets: totalTweetsResult.count ?? 0,
+    total_links: totalLinksResult.count ?? 0,
+    tweets_with_embeddings: tweetsWithEmbeddingsResult.count ?? 0,
+    links_with_embeddings: linksWithEmbeddingsResult.count ?? 0,
     top_authors: topAuthors,
     top_domains: topDomains,
-    last_sync: syncData?.[0]?.last_sync_at ?? null,
+    last_sync: syncDataResult.data?.[0]?.last_sync_at ?? null,
   };
 }
 

@@ -5,51 +5,12 @@
 umask 077
 typeset -F SECONDS
 export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin"
-cd "$HOME/projects/tweet-vault" || exit 1
-mkdir -p logs
 
 if [[ -r "$HOME/.config/agent-infra/tweet-vault-hc.env" ]]; then
   set -a
   source "$HOME/.config/agent-infra/tweet-vault-hc.env"
   set +a
 fi
-
-LOCK_FILE="logs/.sync.lock"
-if command -v lockf >/dev/null 2>&1; then
-  exec 9>>"$LOCK_FILE" || exit 1
-  lockf -s -t 0 9
-  lock_rc=$?
-  if [[ $lock_rc -ne 0 ]]; then
-    if [[ $lock_rc -eq 75 ]]; then
-      echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log
-      exit 0
-    fi
-    exit $lock_rc
-  fi
-elif command -v flock >/dev/null 2>&1; then
-  exec 9>>"$LOCK_FILE" || exit 1
-  if ! flock -n 9; then
-    echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log
-    exit 0
-  fi
-fi
-
-RUN_LOG=""
-ATTEMPT1_LOG=""
-ATTEMPT2_LOG=""
-typeset -i NETWORK_WAIT_S=0
-
-SYNC_OK_RE='^SYNC_RESULT status=ok tweets_added=[0-9]+ interactions=[0-9]+ links_inserted=[0-9]+ metadata_fetched=[0-9]+ metadata_failed=[0-9]+ tweets_embedded=[0-9]+ links_embedded=[0-9]+ embedding_failures=[0-9]+$'
-_STAGES_NON_RECORD='init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings'
-_RETRYABLE_CLASSES='econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])'
-_NONRETRYABLE_CLASSES='pg_statement_timeout|twitter_auth|other|http_(1[0-9][0-9]|2[0-9][0-9]|3[0-9][0-9]|40[0-79]|41[0-9]|42[0-8]|4[3-9][0-9]|50[015-9]|51[0-9]|52[5-9]|5[3-9][0-9])'
-SYNC_RETRYABLE_RE="^SYNC_RESULT status=failed stage=(${_STAGES_NON_RECORD}) class=(${_RETRYABLE_CLASSES}) retryable=true$"
-SYNC_NONRETRYABLE_RE="^SYNC_RESULT status=failed (stage=record_sync class=(${_RETRYABLE_CLASSES}|${_NONRETRYABLE_CLASSES})|stage=(${_STAGES_NON_RECORD}) class=(${_NONRETRYABLE_CLASSES})) retryable=false$"
-
-_cleanup() {
-  rm -f "$RUN_LOG" "${RUN_LOG}.summary" "$ATTEMPT1_LOG" "$ATTEMPT2_LOG"
-}
-trap _cleanup EXIT
 
 _hc_ping() {
   local suffix="$1"
@@ -62,6 +23,73 @@ _hc_ping() {
   else
     curl -fsS -m 8 -X POST "$url" >/dev/null 2>&1 || true
   fi
+}
+
+_hc_ping_body() {
+  local suffix="$1"
+  local url="${HC_PING_TWEET_VAULT_SYNC:-}"
+  [[ "$url" == https://* ]] || { cat >/dev/null; return 0; }
+  url="${url%/}${suffix}"
+  curl -fsS -m 10 -X POST --data-binary @- "$url" >/dev/null 2>&1 || true
+}
+
+_fail_init() {
+  local reason="${1:-init_error}"
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') init failed: ${reason} ===" >> logs/sync.log 2>/dev/null || true
+  printf 'exit=1\nduration_s=0\nattempts=0\nSYNC_RESULT status=failed stage=init class=other retryable=false\n' |
+    _hc_ping_body "/fail"
+  exit 1
+}
+
+cd "$HOME/projects/tweet-vault" || _fail_init "cd_repo"
+mkdir -p logs || _fail_init "mkdir_logs"
+
+LOCK_FILE="logs/.sync.lock"
+if command -v lockf >/dev/null 2>&1; then
+  exec 9>>"$LOCK_FILE" || _fail_init "lock_open"
+  lockf -s -t 0 9
+  lock_rc=$?
+  if [[ $lock_rc -ne 0 ]]; then
+    if [[ $lock_rc -eq 75 ]]; then
+      echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log 2>/dev/null || true
+      exit 0
+    fi
+    _fail_init "lockf_${lock_rc}"
+  fi
+elif command -v flock >/dev/null 2>&1; then
+  exec 9>>"$LOCK_FILE" || _fail_init "lock_open"
+  if ! flock -n 9; then
+    echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') skipped: sync already running ===" >> logs/sync.log 2>/dev/null || true
+    exit 0
+  fi
+fi
+
+RUN_LOG=""
+ATTEMPT1_LOG=""
+ATTEMPT2_LOG=""
+SUMMARY_LOG=""
+typeset -i NETWORK_WAIT_S=0
+
+SYNC_OK_RE='^SYNC_RESULT status=ok tweets_added=[0-9]+ interactions=[0-9]+ links_inserted=[0-9]+ metadata_fetched=[0-9]+ metadata_failed=[0-9]+ tweets_embedded=[0-9]+ links_embedded=[0-9]+ embedding_failures=[0-9]+$'
+_STAGES_NON_RECORD='init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings'
+_RETRYABLE_CLASSES='econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])'
+_NONRETRYABLE_CLASSES='pg_statement_timeout|twitter_auth|other|http_(1[0-9][0-9]|2[0-9][0-9]|3[0-9][0-9]|40[0-79]|41[0-9]|42[0-8]|4[3-9][0-9]|50[015-9]|51[0-9]|52[5-9]|5[3-9][0-9])'
+SYNC_RETRYABLE_RE="^SYNC_RESULT status=failed stage=(${_STAGES_NON_RECORD}) class=(${_RETRYABLE_CLASSES}) retryable=true$"
+SYNC_NONRETRYABLE_RE="^SYNC_RESULT status=failed (stage=record_sync class=(${_RETRYABLE_CLASSES}|${_NONRETRYABLE_CLASSES})|stage=(${_STAGES_NON_RECORD}) class=(${_NONRETRYABLE_CLASSES})) retryable=false$"
+
+_cleanup() {
+  [[ -n "$RUN_LOG" ]] && rm -f "$RUN_LOG"
+  [[ -n "$ATTEMPT1_LOG" ]] && rm -f "$ATTEMPT1_LOG"
+  [[ -n "$ATTEMPT2_LOG" ]] && rm -f "$ATTEMPT2_LOG"
+  [[ -n "$SUMMARY_LOG" ]] && rm -f "$SUMMARY_LOG"
+}
+trap _cleanup EXIT
+
+_alloc_temp() {
+  local tmp
+  tmp=$(mktemp 2>/dev/null) || return 1
+  [[ -n "$tmp" && -f "$tmp" && -w "$tmp" ]] || return 1
+  printf '%s\n' "$tmp"
 }
 
 _resolve_probe_url() {
@@ -160,13 +188,16 @@ _build_hc_summary() {
   } | head -c 512 > "$out_file"
 }
 
-RUN_LOG=$(mktemp)
-ATTEMPT1_LOG=$(mktemp)
-ATTEMPT2_LOG=$(mktemp)
+RUN_LOG=$(_alloc_temp) || _fail_init "mktemp_run_log"
+ATTEMPT1_LOG=$(_alloc_temp) || _fail_init "mktemp_attempt1_log"
+ATTEMPT2_LOG=$(_alloc_temp) || _fail_init "mktemp_attempt2_log"
+SUMMARY_LOG=$(_alloc_temp) || _fail_init "mktemp_summary_log"
 FINAL_ATTEMPT_LOG="$ATTEMPT1_LOG"
 PROBE_URL=$(_resolve_probe_url)
 attempts=1
 typeset -i total_wait_s=0
+typeset -i rc=1
+typeset -i elapsed=0
 _hc_ping "/start"
 
 {
@@ -190,7 +221,7 @@ _hc_ping "/start"
     FINAL_ATTEMPT_LOG="$ATTEMPT2_LOG"
   fi
 
-  typeset -i elapsed=$(( SECONDS - start_ts ))
+  elapsed=$(( SECONDS - start_ts ))
   echo "=== duration=${elapsed}s ==="
   echo "=== exit=$rc ==="
 } >"$RUN_LOG" 2>&1
@@ -202,11 +233,20 @@ if [[ -f logs/sync.log ]]; then
   fi
 fi
 
-cat "$RUN_LOG" >> logs/sync.log
-_build_hc_summary "$FINAL_ATTEMPT_LOG" "$rc" "$elapsed" "$attempts" "$total_wait_s" "${RUN_LOG}.summary"
-if [[ $rc -eq 0 ]]; then
-  _hc_ping "" "${RUN_LOG}.summary"
+cat "$RUN_LOG" >> logs/sync.log 2>/dev/null || true
+if _build_hc_summary "$FINAL_ATTEMPT_LOG" "$rc" "$elapsed" "$attempts" "$total_wait_s" "$SUMMARY_LOG" && [[ -s "$SUMMARY_LOG" ]]; then
+  if [[ $rc -eq 0 ]]; then
+    _hc_ping "" "$SUMMARY_LOG"
+  else
+    _hc_ping "/fail" "$SUMMARY_LOG"
+  fi
 else
-  _hc_ping "/fail" "${RUN_LOG}.summary"
+  if [[ $rc -eq 0 ]]; then
+    printf 'exit=0\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=ok\n' "$elapsed" "$attempts" |
+      _hc_ping_body ""
+  else
+    printf 'exit=%s\nduration_s=%s\nattempts=%s\nSYNC_RESULT status=failed stage=unknown class=unclassified retryable=false\n' "$rc" "$elapsed" "$attempts" |
+      _hc_ping_body "/fail"
+  fi
 fi
 exit $rc

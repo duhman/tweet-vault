@@ -149,6 +149,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
 
   type OperationContext = {
     signal?: AbortSignal;
+    latchNonRetryableStatus: boolean;
     nonRetryableStatus?: number;
   };
   const operationContextStorage = new AsyncLocalStorage<OperationContext>();
@@ -180,14 +181,17 @@ export function attachBodySafeFetchTimeout<T extends object>(
 
   const timelineFetch: FetchLike = async (input, init) => {
     const opContext = operationContextStorage.getStore();
-    if (opContext?.nonRetryableStatus !== undefined) {
+    if (
+      opContext?.latchNonRetryableStatus &&
+      opContext.nonRetryableStatus !== undefined
+    ) {
       throw Object.assign(new Error(`HTTP ${opContext.nonRetryableStatus}`), {
         httpStatus: opContext.nonRetryableStatus,
       });
     }
     const response = await deadlineFetch(input, init);
     if (
-      opContext &&
+      opContext?.latchNonRetryableStatus &&
       response.status >= 400 &&
       response.status !== 404 &&
       !RETRYABLE_STATUS_CODES.has(response.status)
@@ -227,7 +231,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
         (timerId as { unref?: () => void }).unref?.();
         try {
           await operationContextStorage.run(
-            { signal: controller.signal },
+            { signal: controller.signal, latchNonRetryableStatus: false },
             () => queryIdStore.refresh(["Bookmarks", "Likes"], { force: true }),
           );
         } finally {
@@ -244,13 +248,29 @@ export function attachBodySafeFetchTimeout<T extends object>(
 
   const wrapWithOperationDeadline = <A extends unknown[], R>(
     fn: (...args: A) => Promise<R>,
+    latchNonRetryableStatus: boolean,
   ): ((...args: A) => Promise<R>) => {
     return async (...args: A): Promise<R> => {
-      if (operationContextStorage.getStore()) {
-        return fn(...args);
+      const existingContext = operationContextStorage.getStore();
+      if (existingContext) {
+        if (
+          existingContext.latchNonRetryableStatus === latchNonRetryableStatus
+        ) {
+          return fn(...args);
+        }
+        return operationContextStorage.run(
+          {
+            signal: existingContext.signal,
+            latchNonRetryableStatus,
+          },
+          () => fn(...args),
+        );
       }
       const controller = timeoutMs > 0 ? new AbortController() : undefined;
-      const opContext: OperationContext = { signal: controller?.signal };
+      const opContext: OperationContext = {
+        signal: controller?.signal,
+        latchNonRetryableStatus,
+      };
       const timerId =
         controller && timeoutMs > 0
           ? setTimeout(() => {
@@ -291,12 +311,17 @@ export function attachBodySafeFetchTimeout<T extends object>(
     "getAllBookmarks",
     "getLikes",
     "getAllLikes",
-    "getCurrentUser",
   ] as const) {
     const fn = target[methodName];
     if (typeof fn === "function") {
-      target[methodName] = wrapWithOperationDeadline(fn.bind(client));
+      target[methodName] = wrapWithOperationDeadline(fn.bind(client), true);
     }
+  }
+  if (typeof target.getCurrentUser === "function") {
+    target.getCurrentUser = wrapWithOperationDeadline(
+      target.getCurrentUser.bind(client),
+      false,
+    );
   }
 
   return client;

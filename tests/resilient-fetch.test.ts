@@ -1,13 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, constants, readFile, stat } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import {
+  access,
+  chmod,
+  constants,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import { TwitterClient } from "@steipete/bird";
-import { upsertTweets } from "../src/utils/supabase.js";
+import { getStats, upsertTweets } from "../src/utils/supabase.js";
+import { getVaultHealth } from "../src/utils/health.js";
 import {
   DEFAULT_BASE_DELAY_MS,
   DEFAULT_MAX_ATTEMPTS,
@@ -1157,6 +1171,241 @@ test("upsertTweets throws and classifies by HTTP status even when error JSON bod
   }
 });
 
+test("attachBodySafeFetchTimeout lets getCurrentUser recover past 403 while sharing the operation deadline", async () => {
+  // Direct getCurrentUser(): endpoint #1 403 -> endpoint #2 200
+  const directUrls: string[] = [];
+  const directClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(directClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    directUrls.push(url);
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      return new Response("forbidden", { status: 403 });
+    }
+    if (url.includes("api.twitter.com/1.1/account/settings.json")) {
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const directUser = await (directClient as unknown as {
+    getCurrentUser: () => Promise<{
+      success: boolean;
+      user?: { id: string; username: string; name: string };
+      error?: string;
+    }>;
+  }).getCurrentUser();
+  assert.equal(directUser.success, true);
+  assert.equal(directUser.user?.username, "alice");
+  assert.equal(directUser.user?.id, "42");
+  assert.equal(directUrls.length, 2);
+
+  // Nested getLikes(): inner getCurrentUser() hits 403 then 200, outer /Likes hits 200
+  const likesUrls: string[] = [];
+  const likesClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 100,
+  });
+  attachBodySafeFetchTimeout(likesClient, 100, async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    likesUrls.push(url);
+    if (url.includes("x.com/i/api/account/settings.json")) {
+      return new Response("forbidden", { status: 403 });
+    }
+    if (url.includes("api.twitter.com/1.1/account/settings.json")) {
+      return new Response(
+        JSON.stringify({ screen_name: "alice", user_id: "42", name: "Alice" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/Likes")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            user: {
+              result: {
+                timeline: {
+                  timeline: { instructions: [] },
+                },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  const likesRes = await likesClient.getLikes(1);
+  assert.equal(likesRes.success, true);
+  assert.deepEqual(likesRes.tweets, []);
+  assert.ok(likesUrls.some((u) => u.includes("/Likes")));
+
+  // Stalling getCurrentUser() still respects the operation deadline
+  const stalledClient = new TwitterClient({
+    cookies: { authToken: "stub-auth", ct0: "stub-ct0" },
+    timeoutMs: 40,
+  });
+  attachBodySafeFetchTimeout(stalledClient, 40, (_input, init) => {
+    return new Promise((_resolve, reject) => {
+      if (init?.signal?.aborted) {
+        reject(init.signal.reason ?? new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  });
+  const startedAt = Date.now();
+  const stalledUser = await (stalledClient as unknown as {
+    getCurrentUser: () => Promise<{ success: boolean; error?: string }>;
+  }).getCurrentUser();
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(stalledUser.success, false);
+  assert.ok(elapsedMs < 150, `expected stalled getCurrentUser to abort within deadline, took ${elapsedMs}ms`);
+});
+
+test("getVaultHealth records a warning when get_recent_cron_runs fails with falsy error JSON bodies", async () => {
+  for (const status of [503, 412] as const) {
+    for (const body of [null, false, 0, ""] as const) {
+      const supabaseClient = createClient("https://example.supabase.co", "stub-key", {
+        db: { schema: "tweet_vault" },
+        global: {
+          fetch: createResilientFetch({
+            label: "supabase",
+            maxAttempts: 1,
+            sleep: async () => {},
+            logger: () => {},
+            baseFetch: async (input) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+              if (url.includes("/rest/v1/rpc/vault_stats")) {
+                return new Response(
+                  JSON.stringify({
+                    total_tweets: 10,
+                    total_links: 4,
+                    tweets_with_embeddings: 8,
+                    links_with_embeddings: 2,
+                    likes_count: 3,
+                    bookmarks_count: 7,
+                    top_authors: [],
+                    top_domains: [],
+                    last_sync: null,
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (url.includes("/rest/v1/sync_state")) {
+                return new Response(JSON.stringify([]), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              return new Response(null, {
+                status: 200,
+                headers: {
+                  "content-range": "*/0",
+                  "content-type": "application/json",
+                },
+              });
+            },
+          }) as typeof fetch,
+        },
+      });
+
+      const publicSupabaseClient = createClient("https://example.supabase.co", "stub-key", {
+        db: { schema: "public" },
+        global: {
+          fetch: createResilientFetch({
+            label: "supabase-public",
+            maxAttempts: 1,
+            sleep: async () => {},
+            logger: () => {},
+            baseFetch: async () =>
+              new Response(JSON.stringify(body), {
+                status,
+                headers: { "content-type": "application/json" },
+              }),
+          }) as typeof fetch,
+        },
+      });
+
+      const health = await getVaultHealth({
+        includeCron: true,
+        supabaseClient,
+        publicSupabaseClient,
+      });
+
+      assert.deepEqual(health.cron_jobs, []);
+      assert.equal(health.warnings.length, 1);
+      assert.match(health.warnings[0]!, /^cron_status_unavailable:\S/);
+    }
+  }
+});
+
+test("getStats throws rather than returning zero totals when RPC and fallback queries fail with falsy error bodies", async () => {
+  for (const status of [503, 412] as const) {
+    for (const body of [null, false, 0, ""] as const) {
+      for (const failStage of ["all", "last_fallback_query"] as const) {
+        const sb = createClient("https://example.supabase.co", "stub-key", {
+          db: { schema: "tweet_vault" },
+          global: {
+            fetch: createResilientFetch({
+              label: "supabase",
+              maxAttempts: 1,
+              sleep: async () => {},
+              logger: () => {},
+              baseFetch: async (input) => {
+                const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                if (failStage === "last_fallback_query") {
+                  if (url.includes("/rest/v1/rpc/vault_stats")) {
+                    return new Response(JSON.stringify({ message: "not found" }), {
+                      status: 404,
+                      headers: { "content-type": "application/json" },
+                    });
+                  }
+                  if (!url.includes("/rest/v1/sync_state")) {
+                    return new Response(JSON.stringify([]), {
+                      status: 200,
+                      headers: {
+                        "content-range": "*/0",
+                        "content-type": "application/json",
+                      },
+                    });
+                  }
+                }
+                return new Response(JSON.stringify(body), {
+                  status,
+                  headers: { "content-type": "application/json" },
+                });
+              },
+            }) as typeof fetch,
+          },
+        });
+
+        let caught: unknown;
+        try {
+          await getStats(sb);
+        } catch (error) {
+          caught = error;
+        }
+
+        assert.ok(
+          caught,
+          `expected getStats (${failStage}) HTTP ${status} with JSON ${JSON.stringify(body)} to throw`,
+        );
+        assert.equal((caught as { httpStatus?: number }).httpStatus, status);
+      }
+    }
+  }
+});
+
 test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent SYNC_RESULT schema, umask 077, secret-free", async () => {
   const scriptPath = join(root, "scripts", "scheduled-sync.sh");
   await access(scriptPath, constants.F_OK);
@@ -1176,6 +1425,114 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.match(content, /SYNC_RETRYABLE_RE=/);
   assert.match(content, /SYNC_NONRETRYABLE_RE=/);
   assert.match(content, /_build_hc_summary/);
+  assert.match(content, /_alloc_temp/);
+  assert.match(content, /_fail_init/);
+  assert.match(content, /_hc_ping_body/);
+  assert.match(content, /SUMMARY_LOG=/);
+  assert.match(content, /typeset -i rc=1/);
+  assert.doesNotMatch(content, /\$\{RUN_LOG\}\.summary/);
   assert.doesNotMatch(content, /Authenticated as/);
   assert.doesNotMatch(content, /tail -c 8192 "\$RUN_LOG"/);
+});
+
+test("scheduled-sync.sh aborts cleanly, skips bun, cleans temp files, and pings /fail when mktemp fails", async () => {
+  const zshCheck = spawnSync("zsh", ["--version"], { encoding: "utf8" });
+  if (zshCheck.status !== 0) {
+    return;
+  }
+
+  const scriptPath = join(root, "scripts", "scheduled-sync.sh");
+  for (const failOnCall of [1, 2] as const) {
+    const sandbox = await mkdtemp(join(tmpdir(), "tv-sched-mktemp-"));
+    try {
+      const fakeHome = join(sandbox, "home");
+      const fakeBin = join(fakeHome, ".local", "bin");
+      const hcDir = join(fakeHome, ".config", "agent-infra");
+      const repoDir = join(fakeHome, "projects", "tweet-vault");
+      const allocDir = join(sandbox, "allocs");
+      const curlLog = join(sandbox, "curl.log");
+      const bunCalls = join(sandbox, "bun.calls");
+      const countFile = join(sandbox, "mktemp.count");
+
+      await mkdir(fakeBin, { recursive: true });
+      await mkdir(hcDir, { recursive: true });
+      await mkdir(join(repoDir, "logs"), { recursive: true });
+      await mkdir(allocDir, { recursive: true });
+
+      await writeFile(
+        join(hcDir, "tweet-vault-hc.env"),
+        'HC_PING_TWEET_VAULT_SYNC="https://hc.example.invalid/ping-id"\n',
+        "utf8",
+      );
+
+      const mktempStub = join(fakeBin, "mktemp");
+      await writeFile(
+        mktempStub,
+        `#!/bin/sh
+n=0
+if [ -f "${countFile}" ]; then
+  n=$(cat "${countFile}")
+fi
+n=$((n + 1))
+printf '%s' "$n" > "${countFile}"
+if [ "$n" -ge ${failOnCall} ]; then
+  echo "mktemp: disk quota exceeded" >&2
+  exit 1
+fi
+f="${allocDir}/tmp.$n"
+: > "$f"
+printf '%s\\n' "$f"
+`,
+        "utf8",
+      );
+      await chmod(mktempStub, 0o755);
+
+      const curlStub = join(fakeBin, "curl");
+      await writeFile(
+        curlStub,
+        `#!/bin/sh
+{
+  printf 'ARGS:%s\\n' "$*"
+  cat
+  printf '\\n---\\n'
+} >> "${curlLog}"
+exit 0
+`,
+        "utf8",
+      );
+      await chmod(curlStub, 0o755);
+
+      const bunStub = join(fakeBin, "bun");
+      await writeFile(
+        bunStub,
+        `#!/bin/sh
+echo called >> "${bunCalls}"
+exit 99
+`,
+        "utf8",
+      );
+      await chmod(bunStub, 0o755);
+
+      const res = spawnSync("zsh", [scriptPath], {
+        env: { ...process.env, HOME: fakeHome },
+        encoding: "utf8",
+      });
+
+      assert.equal(res.status, 1, `expected exit 1 on mktemp failOnCall=${failOnCall}, stderr=${res.stderr}`);
+      await assert.rejects(() => access(bunCalls, constants.F_OK));
+
+      const curlRecorded = await readFile(curlLog, "utf8");
+      assert.doesNotMatch(curlRecorded, /\/start/);
+      assert.match(curlRecorded, /https:\/\/hc\.example\.invalid\/ping-id\/fail/);
+      assert.match(
+        curlRecorded,
+        /SYNC_RESULT status=failed stage=init class=other retryable=false/,
+      );
+
+      const leftover = await readdir(allocDir);
+      assert.deepEqual(leftover, []);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }
 });
