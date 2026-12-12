@@ -3,6 +3,8 @@
  *
  * Usage:
  *   bun run scripts/sync-from-bird.ts
+ *   bun run scripts/sync-from-bird.ts --check-coverage
+ *   bun run scripts/sync-from-bird.ts --continuous
  *   bun run scripts/sync-from-bird.ts --all --max-pages=10
  *   bun run scripts/sync-from-bird.ts --likes-only --count=100
  */
@@ -17,6 +19,13 @@ import {
   type SearchResult,
 } from "@steipete/bird";
 import { createRuntimeQueryIdStore } from "@steipete/bird/dist/lib/runtime-query-ids.js";
+import {
+  extractCursorFromInstructions, unwrapTweetResult,
+} from "@steipete/bird/dist/lib/twitter-client-utils.js";
+import {
+  accountKey, collectUntilOverlap, CoverageGap, DEFAULT_PAGES, loadContinuity,
+  PAGE_LIMIT, saveInteractions, verifyInteractions,
+} from "../src/process/continuity.js";
 import { processTweets } from "../src/process/tweets.js";
 import {
   extractLinksFromTweets,
@@ -46,6 +55,9 @@ import { fileURLToPath } from "url";
 config({ override: true });
 
 export interface CliOptions {
+  continuous: boolean;
+  checkOnly: boolean;
+  fromEnd: boolean;
   fetchAll: boolean;
   count: number;
   maxPages?: number;
@@ -61,9 +73,16 @@ export interface TimelineFetchResult {
   kind: InteractionType;
   tweets: TweetData[];
   nextCursor?: string;
+  end?: boolean;
 }
 
 export function parseOptions(args: string[]): CliOptions {
+  const checkOnly = args.includes("--check-coverage");
+  const continuous = checkOnly || args.includes("--continuous");
+  const fromEnd = args.includes("--bootstrap-from-end");
+  if (fromEnd && !continuous) {
+    throw new CoverageGap("Recovery requires --check-coverage or --continuous");
+  }
   const fetchAll = args.includes("--all");
   const bookmarksOnly = args.includes("--bookmarks-only");
   const likesOnly = args.includes("--likes-only");
@@ -84,10 +103,18 @@ export function parseOptions(args: string[]): CliOptions {
     ? parseInt(embedRoundsArg.split("=")[1], 10)
     : 5;
 
+  if (continuous && (fetchAll || bookmarksOnly || likesOnly || cursorArg || countArg ||
+      (maxPagesArg && (!/^--max-pages=\d+$/.test(maxPagesArg) || !maxPages ||
+        maxPages > PAGE_LIMIT)))) {
+    throw new CoverageGap("Continuous sync requires both feeds from the head and a valid page limit");
+  }
   return {
+    continuous,
+    checkOnly,
+    fromEnd,
     fetchAll,
     count,
-    maxPages: Number.isFinite(maxPages) ? maxPages : undefined,
+    maxPages: Number.isFinite(maxPages) ? maxPages : continuous ? DEFAULT_PAGES : undefined,
     cursor,
     bookmarksOnly,
     likesOnly,
@@ -379,6 +406,7 @@ export function attachBodySafeFetchTimeout<T extends object>(
       response.ok
     ) {
       opContext.lastPageSucceeded = true;
+      observePage(response, pageKey);
     }
     return response;
   };
@@ -764,8 +792,74 @@ export async function fetchTimeline(
   };
 }
 
+// Bird intentionally flattens GraphQL errors and repeated cursors. Observe
+// only the JSON Bird is already consuming, inside this one-page operation.
+// Manual reads, retries, discovery and unrelated fetches keep their behavior.
+type PageObservation = {
+  key: string;
+  payload?: any;
+};
+const observedPage = new AsyncLocalStorage<PageObservation>();
+
+function observePage(response: Response, key: string) {
+  const page = observedPage.getStore();
+  if (!page || key !== page.key) return;
+  const read = response.json.bind(response);
+  Object.defineProperty(response, "json", {
+    configurable: true,
+    value: async () => {
+      page.payload = await read();
+      return page.payload;
+    },
+  });
+}
+
+export async function fetchContinuousPage(
+  client: TwitterClient, kind: InteractionType, cursor?: string,
+): Promise<TimelineFetchResult> {
+  const key = (kind === "bookmark" ? "Bookmarks:" : "Likes:") + (cursor ?? "");
+  const observation: PageObservation = { key };
+  const page = await observedPage.run(observation, () => fetchTimeline(client, kind, {
+    fetchAll: true, maxPages: 1, count: 20, cursor,
+  }));
+  const payload = observation.payload;
+  const instructions = kind === "bookmark"
+    ? payload?.data?.bookmark_timeline_v2?.timeline?.instructions
+    : payload?.data?.user?.result?.timeline?.timeline?.instructions;
+  if (!Array.isArray(instructions) || payload.errors?.length) {
+    throw new CoverageGap("Missing or partial feed response");
+  }
+  const bottom = extractCursorFromInstructions(instructions);
+  if (bottom !== page.nextCursor || (bottom && bottom === cursor)) {
+    throw new CoverageGap("Missing or repeated cursor");
+  }
+  const mapped = new Set(page.tweets.map(t => t.id));
+  for (const instruction of instructions) {
+    for (const entry of instruction.entries ?? []) {
+      // Check Bird's supported result positions, including visibility wrappers
+      // which this client version can omit before mapping. A tombstone with
+      // no accessible result does not supply an ID to ingest.
+      const content = entry.content;
+      for (const part of [content, ...(content?.items ?? [])]) {
+        for (const slot of [part, part?.item, part?.content]) {
+          const raw = slot?.itemContent?.tweet_results?.result;
+          const result = unwrapTweetResult(raw);
+          const id = result?.rest_id;
+          if ((id && !mapped.has(id)) || (result?.__typename === "Tweet" && !id)) {
+            throw new CoverageGap("Unparsed feed item");
+          }
+        }
+      }
+    }
+  }
+  const end = instructions.some(instruction =>
+    instruction.type === "TimelineTerminateTimeline" && instruction.direction === "Bottom");
+  return { ...page, end };
+}
+
 export type SyncStage =
   | "twitter_auth"
+  | "load_checkpoint"
   | "twitter_bookmarks"
   | "twitter_likes"
   | "upsert_tweets"
@@ -840,6 +934,7 @@ export async function main() {
 
   console.log("Step 0: Connecting to Twitter...");
   let client: TwitterClient;
+  let userId: string;
   try {
     client = await getClient();
     const sessionClient = client;
@@ -892,12 +987,18 @@ export async function main() {
     if (!user.success || !user.user) {
       throw new Error("Could not authenticate with Twitter");
     }
-    console.log(`  ✅ Authenticated as @${user.user.username}\n`);
+    userId = user.user.id;
+    if (options.continuous) {
+      // The one-page Likes helper otherwise repeats identity discovery on every request.
+      const bound = user.user;
+      client.getCurrentUser = async () => ({ success: true, user: bound });
+    }
+    console.log("  ✅ Authenticated");
   } catch (error) {
     console.error("  ❌ Failed to connect to Twitter");
     console.error("     Make sure you're logged into Twitter in Safari,");
     console.error("     or set AUTH_TOKEN and CT0 environment variables.");
-    if (error instanceof Error) {
+    if (!options.continuous && error instanceof Error) {
       console.error(`\n     Error: ${error.message}`);
     }
     const { failureClass, retryable } = classifySyncFailure(
@@ -914,16 +1015,32 @@ export async function main() {
   const includeLikes = !options.bookmarksOnly;
 
   const timelineResults: TimelineFetchResult[] = [];
-  let currentStage: SyncStage = "twitter_bookmarks";
+  let currentStage: SyncStage = "load_checkpoint";
 
   try {
     console.log("Step 1/5: Fetching timelines from Twitter...");
+    const state = options.continuous ? await loadContinuity(userId, undefined, options.fromEnd) : undefined;
+    const continuity = state && { ...state.previous };
+    const pages = { bookmark: 0, like: 0 };
+    const coverage: Partial<Record<InteractionType, "overlap" | "end">> = {};
+    const readFeed = async (kind: InteractionType): Promise<TimelineFetchResult> => {
+      const retry = { label: "twitter-" + kind + "s" };
+      if (!continuity) {
+        return withTransientRetry(() => fetchTimeline(client, kind, options), retry);
+      }
+      const result = await collectUntilOverlap(continuity[kind], options.maxPages ?? DEFAULT_PAGES,
+        cursor => withTransientRetry(() => fetchContinuousPage(client, kind, cursor), retry),
+        options.fromEnd);
+      continuity[kind] = result.anchors;
+      pages[kind] = result.pages;
+      coverage[kind] = result.reason;
+      console.log("FEED_COVERAGE feed=" + kind + " pages=" + result.pages +
+        " items=" + result.tweets.length + " " + result.reason + "=confirmed");
+      return { kind, tweets: result.tweets };
+    };
     if (includeBookmarks) {
       currentStage = "twitter_bookmarks";
-      const bookmarkResult = await withTransientRetry(
-        () => fetchTimeline(client, "bookmark", options),
-        { label: "twitter-bookmarks" },
-      );
+      const bookmarkResult = await readFeed("bookmark");
       timelineResults.push(bookmarkResult);
       console.log(
         `  ✅ Bookmarks fetched: ${bookmarkResult.tweets.length}${bookmarkResult.nextCursor ? " (next cursor available)" : ""}`,
@@ -931,10 +1048,7 @@ export async function main() {
     }
     if (includeLikes) {
       currentStage = "twitter_likes";
-      const likesResult = await withTransientRetry(
-        () => fetchTimeline(client, "like", options),
-        { label: "twitter-likes" },
-      );
+      const likesResult = await readFeed("like");
       timelineResults.push(likesResult);
       console.log(
         `  ✅ Likes fetched: ${likesResult.tweets.length}${likesResult.nextCursor ? " (next cursor available)" : ""}`,
@@ -942,6 +1056,30 @@ export async function main() {
     }
     console.log();
 
+    if (options.fromEnd) {
+      // This operation can only confirm a fully stored history. It never
+      // backfills, refreshes or enriches a single interaction.
+      if (!continuity || coverage.bookmark !== "end" || coverage.like !== "end") {
+        throw new CoverageGap("Missing complete feed proof");
+      }
+      currentStage = "load_checkpoint";
+      await verifyInteractions(timelineResults.flatMap(({ kind, tweets }) =>
+        tweets.map(t => ({ tweet_id: t.id, interaction_type: kind }))));
+      if (!options.checkOnly) {
+        currentStage = "record_sync";
+        await recordSync({
+          last_sync_at: new Date().toISOString(), sync_type: "bird",
+          tweets_added: 0, links_processed: 0, embeddings_generated: 0,
+          metadata: { fetch_mode: "continuous", recovery: true, coverage, pages, continuity },
+        });
+        console.log("COVERAGE_RESULT status=ok bootstrap=true writes=1");
+        return;
+      }
+    }
+    if (options.checkOnly) {
+      console.log("COVERAGE_RESULT status=ok bootstrap=" + state?.bootstrap + " writes=0");
+      return;
+    }
     const allTweets = timelineResults.flatMap((result) => result.tweets);
     if (allTweets.length === 0) {
       console.log("No tweets found from selected timelines. Exiting.");
@@ -961,6 +1099,9 @@ export async function main() {
     console.log("Step 2/5: Upserting canonical tweets + interactions...");
     currentStage = "upsert_tweets";
     const { tweets, added, skipped } = await processTweets(transformed);
+    if (state && tweets.length !== transformed.length) {
+      throw new CoverageGap("Incomplete tweet parsing");
+    }
 
     const bookmarks = timelineResults.find(
       (result) => result.kind === "bookmark",
@@ -984,10 +1125,17 @@ export async function main() {
     }));
 
     currentStage = "upsert_interactions";
-    const interactionResult = await upsertTweetInteractions([
-      ...bookmarkInteractions,
-      ...likeInteractions,
-    ]);
+    const interactions = [...bookmarkInteractions, ...likeInteractions];
+    const seedManual = !state && !options.fetchAll && options.count === 50 &&
+      !!bookmarks?.tweets.length && !!likes?.tweets.length && tweets.length === transformed.length;
+    const interactionResult = state || seedManual
+      ? await saveInteractions(interactions, !!state?.bootstrap)
+      : await upsertTweetInteractions(interactions);
+    const seed = seedManual ? {
+      account: accountKey(userId),
+      bookmark: bookmarks!.tweets.map(t => t.id),
+      like: likes!.tweets.map(t => t.id),
+    } : undefined;
 
     console.log(`  ✅ Canonical tweets added: ${added}`);
     console.log(`  ⏭️  Tweets updated/skipped: ${skipped}`);
@@ -1060,7 +1208,9 @@ export async function main() {
         fetched_likes: likes?.tweets.length ?? 0,
         next_bookmark_cursor: bookmarks?.nextCursor ?? null,
         next_likes_cursor: likes?.nextCursor ?? null,
-        fetch_mode: options.fetchAll ? "all" : `count:${options.count}`,
+        ...(seed ? { coverage_seed: seed } : {}),
+        ...(continuity ? { continuity, pages, coverage, bootstrap: state?.bootstrap } : {}),
+        fetch_mode: continuity ? "continuous" : options.fetchAll ? "all" : `count:${options.count}`,
         max_pages: options.maxPages ?? null,
         interactions_inserted: interactionResult.inserted,
         interactions_updated: interactionResult.updated,
@@ -1089,7 +1239,12 @@ export async function main() {
       currentStage,
       error,
     );
-    console.error("Fatal error:", error);
+    if (options.continuous) {
+      const reason = error instanceof CoverageGap ? error.message.replaceAll(" ", "_") : failureClass;
+      console.error("FEED_GAP stage=" + currentStage + " reason=" + reason);
+    } else {
+      console.error("Fatal error:", error);
+    }
     console.log(
       `SYNC_RESULT status=failed stage=${currentStage} class=${failureClass} retryable=${retryable}`,
     );

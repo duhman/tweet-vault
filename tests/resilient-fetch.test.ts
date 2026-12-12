@@ -2728,6 +2728,7 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.doesNotMatch(content, /eyJ[A-Za-z0-9_-]{10,}/);
   assert.match(content, /^umask 077/m);
   assert.match(content, /^typeset -F SECONDS/m);
+  assert.equal(content.match(/bun run sync --continuous >/g)?.length, 2);
   assert.match(content, /\$HOME\/\.config\/agent-infra\/tweet-vault-hc\.env/);
   assert.match(content, /lockf -s -t 0 9/);
   assert.match(content, /flock -n -E 75 9/);
@@ -2736,6 +2737,7 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.match(content, /LC_ALL=C printf '%\.3f'/);
   assert.match(content, /SYNC_OK_RE=/);
   assert.match(content, /SYNC_RETRYABLE_RE=/);
+  assert.match(content, /_STAGES_NON_RECORD=.*\|load_checkpoint\|/);
   assert.match(content, /SYNC_NONRETRYABLE_RE=/);
   assert.match(content, /_build_hc_summary/);
   assert.match(content, /_alloc_temp/);

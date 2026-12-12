@@ -78,7 +78,9 @@ export interface TweetVaultStats {
 // inserting 25 new tweets 0.2 s.
 const TWEET_CHUNK_SIZE = 25;
 const LINK_CHUNK_SIZE = 200;
-const INTERACTION_CHUNK_SIZE = 500;
+// Long X IDs are part of the URL in PostgREST .in() reads. Stay below
+// common 8 KiB request-line limits even after percent encoding.
+const INTERACTION_CHUNK_SIZE = 200;
 const STATEMENT_TIMEOUT = "57014";
 let supabaseClient: any = null;
 

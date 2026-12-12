@@ -89,7 +89,7 @@ SUMMARY_LOG=""
 typeset -i NETWORK_WAIT_S=0
 
 SYNC_OK_RE='^SYNC_RESULT status=ok tweets_added=[0-9]+ interactions=[0-9]+ links_inserted=[0-9]+ metadata_fetched=[0-9]+ metadata_failed=[0-9]+ tweets_embedded=[0-9]+ links_embedded=[0-9]+ embedding_failures=[0-9]+$'
-_STAGES_NON_RECORD='init|twitter_auth|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings'
+_STAGES_NON_RECORD='init|twitter_auth|load_checkpoint|twitter_bookmarks|twitter_likes|upsert_tweets|upsert_interactions|extract_links|fetch_metadata|embeddings'
 _RETRYABLE_CLASSES='econnreset|socket_closed|timeout|request_timeout|aborted|enotfound|eai_again|etimedout|econnrefused|epipe|enetunreach|ehostunreach|econnaborted|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|failedtoopensocket|connectionrefused|network_error|transient_error|http_(408|429|50[234]|52[0-4])'
 _NONRETRYABLE_CLASSES='pg_statement_timeout|twitter_auth|other|http_(1[0-9][0-9]|2[0-9][0-9]|3[0-9][0-9]|40[0-79]|41[0-9]|42[0-8]|4[3-9][0-9]|50[015-9]|51[0-9]|52[5-9]|5[3-9][0-9])'
 SYNC_RETRYABLE_RE="^SYNC_RESULT status=failed stage=(${_STAGES_NON_RECORD}) class=(${_RETRYABLE_CLASSES}) retryable=true$"
@@ -223,7 +223,7 @@ _hc_ping "/start"
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') scheduled sync start ==="
   _wait_for_network "$PROBE_URL"
   total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
-  bun run sync >"$ATTEMPT1_LOG" 2>&1
+  bun run sync --continuous >"$ATTEMPT1_LOG" 2>&1
   rc=$?
   cat "$ATTEMPT1_LOG"
 
@@ -233,7 +233,7 @@ _hc_ping "/start"
     sleep 15
     _wait_for_network "$PROBE_URL"
     total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
-    bun run sync >"$ATTEMPT2_LOG" 2>&1
+    bun run sync --continuous >"$ATTEMPT2_LOG" 2>&1
     rc=$?
     cat "$ATTEMPT2_LOG"
     FINAL_ATTEMPT_LOG="$ATTEMPT2_LOG"
