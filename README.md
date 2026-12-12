@@ -233,7 +233,19 @@ vectors from a different embedding space.
 
 ## Automated Processing
 
-Tweet Vault has two processing surfaces:
+### Scheduled Mac sync
+
+The launchd wrapper runs `bun run sync --continuous` for both attempts. Preview the same two feeds with `bun run sync --check-coverage`. The preview authenticates, reads the last completed state and follows the live feeds without writing tweets, interactions, links, embeddings or a new checkpoint.
+
+The first run uses the last successful two-feed `count:50` run and its recent, same-source interactions. This assumes one existing account. Check the preview before rollout. Later runs bind both windows to that account, start at the head and follow up to 16 pages of 20 items per feed. They look for eight consecutive distinct members of the previous window (all members for a shorter window) or an explicit bottom termination signal in the response. A missing cursor alone proves nothing. An empty feed cannot establish a new window. Overlap assumes newest-first delivery. Arbitrary reshuffling, items that disappeared between runs and gaps before the baseline remain unobservable.
+
+Both windows move in one `sync_state` record only after both scans, tweet parsing, interaction read-back and the usual processing stages finish. Metadata and embedding backlog counts remain separate from capture. The first run preserves old interaction timestamps so an interrupted bootstrap can retry. Manual sync modes never replace an established continuous checkpoint. Do not run competing continuous writers outside the wrapper lock.
+
+A `FEED_GAP` failure in the local log and a failed sync summary mean coverage was not confirmed. Resolve identity, rate-limit or parsing errors first. For a missed wake, preview with `--check-coverage --max-pages=32` (maximum 50). A larger catch-up write needs explicit authorization. Never reset a missing checkpoint just to clear an alert. Reverting the wrapper to `bun run sync` restores the old fixed window while preserving past checkpoints.
+
+### Supabase functions
+
+The optional remote jobs cover two processing surfaces:
 
 - `tweet-vault-sync`: acquisition job that fetches new X/Twitter bookmarks.
 - `process-tweets`: enrichment job that fetches link metadata and generates pending embeddings.

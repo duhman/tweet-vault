@@ -223,7 +223,7 @@ _hc_ping "/start"
   echo "=== $(date '+%Y-%m-%d %H:%M:%S %z') scheduled sync start ==="
   _wait_for_network "$PROBE_URL"
   total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
-  bun run sync >"$ATTEMPT1_LOG" 2>&1
+  bun run sync --continuous >"$ATTEMPT1_LOG" 2>&1
   rc=$?
   cat "$ATTEMPT1_LOG"
 
@@ -233,7 +233,7 @@ _hc_ping "/start"
     sleep 15
     _wait_for_network "$PROBE_URL"
     total_wait_s=$(( total_wait_s + NETWORK_WAIT_S ))
-    bun run sync >"$ATTEMPT2_LOG" 2>&1
+    bun run sync --continuous >"$ATTEMPT2_LOG" 2>&1
     rc=$?
     cat "$ATTEMPT2_LOG"
     FINAL_ATTEMPT_LOG="$ATTEMPT2_LOG"

@@ -235,7 +235,7 @@ export async function processTweets(
     }
 
     if (!tweet) {
-      console.warn("Failed to parse tweet:", tweetData);
+      console.warn("Failed to parse tweet");
       skipped++;
       continue;
     }
