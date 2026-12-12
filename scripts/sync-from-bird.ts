@@ -837,8 +837,9 @@ export async function fetchContinuousPage(
       for (const part of [content, ...(content?.items ?? [])]) {
         for (const slot of [part, part?.item, part?.content]) {
           const raw = slot?.itemContent?.tweet_results?.result;
-          const id = unwrapTweetResult(raw)?.rest_id;
-          if ((id && !mapped.has(id)) || (raw?.__typename === "Tweet" && !id)) {
+          const result = unwrapTweetResult(raw);
+          const id = result?.rest_id;
+          if ((id && !mapped.has(id)) || (result?.__typename === "Tweet" && !id)) {
             throw new CoverageGap("Unparsed feed item");
           }
         }

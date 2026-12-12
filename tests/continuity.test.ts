@@ -231,6 +231,15 @@ for (const kind of ["bookmark", "like"] as const) {
         fetchContinuousPage(clientWith(nested), kind),
         /item/,
       );
+      nested.instructions[0].entries.at(
+        -1,
+      ).content.itemContent.tweet_results.result.tweet = {
+        __typename: "Tweet",
+      };
+      await assert.rejects(
+        fetchContinuousPage(clientWith(nested), kind),
+        /item/,
+      );
       const withMissingItem = instructions("42", "next");
       withMissingItem.instructions[0].entries.push({
         content: {
@@ -427,6 +436,25 @@ test("an explicit bottom termination is distinct from losing a cursor", async ()
   const reachedEnd = await collectUntilOverlap(prior, 16, async () => end);
   assert.equal(reachedEnd.reason, "end");
   assert.deepEqual(reachedEnd.anchors, ids(3));
+  const tail = await collectUntilOverlap(prior, 16, async (cursor) =>
+    cursor
+      ? { tweets: [], end: true }
+      : { tweets: asItems(ids(20)), nextCursor: "tail" },
+  );
+  assert.equal(tail.reason, "end");
+  assert.deepEqual(tail.anchors, ids(20));
+  await assert.rejects(
+    collectUntilOverlap(prior, 16, async () => ({ tweets: [], end: true })),
+    /empty/,
+  );
+  await assert.rejects(
+    collectUntilOverlap(prior, 16, async (cursor) =>
+      cursor
+        ? { tweets: [], end: true, nextCursor: "unexpected" }
+        : { tweets: asItems(ids(20)), nextCursor: "tail" },
+    ),
+    /empty|cursor/,
+  );
   await assert.rejects(
     collectUntilOverlap(prior, 16, async () => ({
       ...end,

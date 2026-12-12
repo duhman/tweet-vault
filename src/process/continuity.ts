@@ -68,8 +68,14 @@ export async function collectUntilOverlap<T extends { id: string }>(
   });
   for (let pages = 1; pages <= maxPages; pages++) {
     const page = await fetch(cursor);
-    if (!page.tweets.length)
+    if (!page.tweets.length) {
+      // An exact page boundary can carry the end marker on its own page.
+      // An empty head cannot establish a checkpoint.
+      if (tweets.length && page.end === true && page.nextCursor === undefined) {
+        return covered(pages, "end");
+      }
       throw new CoverageGap("Unexpected empty feed page");
+    }
     if (page.nextCursor !== undefined) {
       if (page.end || !page.nextCursor.trim() || cursors.has(page.nextCursor)) {
         throw new CoverageGap("Repeated or invalid cursor");
