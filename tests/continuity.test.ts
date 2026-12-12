@@ -278,6 +278,16 @@ function savedRows(sync: Row[], interactions: Row[] = []) {
           );
           return this;
         },
+        is(key: string, value: null) {
+          rows = rows.filter((r) => (r[key] ?? null) === value);
+          return this;
+        },
+        gt(key: string, value: number) {
+          rows = rows.filter(
+            (r) => key.split("->").reduce<any>((x, k) => x?.[k], r) > value,
+          );
+          return this;
+        },
         lte(key: string, value: string) {
           rows = rows.filter((r) => r[key] <= value);
           return this;
@@ -335,7 +345,18 @@ test("only previously committed same-feed rows can seed the very first checkpoin
   };
   const state = await loadContinuity(
     "42",
-    savedRows([legacy], [partial, ...rows]),
+    savedRows(
+      [
+        legacy,
+        {
+          ...legacy,
+          id: 2,
+          metadata: { ...legacy.metadata, fetched_likes: 0 },
+        },
+        { ...legacy, id: 3, error_message: "failed" },
+      ],
+      [partial, ...rows],
+    ),
   );
   assert.equal(state.bootstrap, true);
   assert.deepEqual(state.previous, checkpoint);
@@ -511,4 +532,65 @@ test("a large missed wake verifies 600 unique interactions in bounded lookups", 
   assert.equal((await saveInteractions(items, false, stub.client)).inserted, 0);
   assert.equal(stub.tables.tweet_interactions.size, 600);
   assert.ok(stub.upserts.length >= 6);
+});
+
+test("stored two-feed membership survives a later manual refresh of every timestamp", async () => {
+  const withIds = {
+    ...legacy,
+    metadata: { ...legacy.metadata, coverage_seed: checkpoint },
+  };
+  const full = {
+    ...legacy,
+    id: 2,
+    metadata: { ...legacy.metadata, fetch_mode: "all" },
+  };
+  const latest = {
+    ...legacy,
+    id: 3,
+    metadata: { ...legacy.metadata, fetched_likes: 0 },
+  };
+  const client = savedRows([withIds, full, latest]);
+  assert.deepEqual(await loadContinuity("42", client), {
+    previous: checkpoint,
+    bootstrap: true,
+  });
+  await assert.rejects(loadContinuity("100", client), /account/);
+  const damaged = {
+    ...withIds,
+    metadata: {
+      ...withIds.metadata,
+      coverage_seed: { ...checkpoint, bookmark: [] },
+    },
+  };
+  await assert.rejects(loadContinuity("42", savedRows([damaged])), /seed/);
+});
+
+test("recovery requires an explicit end and can never replace an established checkpoint", async () => {
+  assert.throws(() => parseOptions(["--bootstrap-from-end"]));
+  assert.equal(
+    parseOptions(["--check-coverage", "--bootstrap-from-end"]).fromEnd,
+    true,
+  );
+  await assert.rejects(
+    loadContinuity("42", savedRows([completed]), true),
+    /established/,
+  );
+  const legacyOnly = await loadContinuity("42", savedRows([legacy]), true);
+  assert.deepEqual(legacyOnly.previous.bookmark, []);
+  await assert.rejects(
+    collectUntilOverlap([], 16, pages(ids(20)), true),
+    /overlap/,
+  );
+  const scan = await collectUntilOverlap(
+    [],
+    16,
+    async (cursor) =>
+      cursor
+        ? { tweets: asItems(ids(4, 21)), end: true }
+        : { tweets: asItems(ids(20)), nextCursor: "second" },
+    true,
+  );
+  assert.equal(scan.reason, "end");
+  assert.equal(scan.tweets.length, 24);
+  assert.deepEqual(scan.anchors, ids(20));
 });

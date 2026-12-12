@@ -2737,6 +2737,7 @@ test("scheduled-sync.sh contract: kernel lockf, float SECONDS probe, consistent 
   assert.match(content, /LC_ALL=C printf '%\.3f'/);
   assert.match(content, /SYNC_OK_RE=/);
   assert.match(content, /SYNC_RETRYABLE_RE=/);
+  assert.match(content, /_STAGES_NON_RECORD=.*\|load_checkpoint\|/);
   assert.match(content, /SYNC_NONRETRYABLE_RE=/);
   assert.match(content, /_build_hc_summary/);
   assert.match(content, /_alloc_temp/);

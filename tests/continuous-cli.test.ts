@@ -8,7 +8,17 @@ import { fileURLToPath } from "node:url";
 
 const path = (name: string) => fileURLToPath(new URL(name, import.meta.url));
 
-for (const mode of ["success", "preview", "page", "lost"]) {
+for (const mode of [
+  "success",
+  "checkpoint",
+  "preview",
+  "page",
+  "lost",
+  "manual",
+  "recover",
+  "recover-preview",
+  "recover-missing",
+]) {
   test("continuous CLI through Bird and Supabase: " + mode, () => {
     const cwd = mkdtempSync(join(tmpdir(), "feed-cli-"));
     try {
@@ -18,7 +28,12 @@ for (const mode of ["success", "preview", "page", "lost"]) {
           "--preload",
           path("./support/continuous-cli.ts"),
           path("../scripts/sync-from-bird.ts"),
-          mode === "preview" ? "--check-coverage" : "--continuous",
+          mode === "manual"
+            ? "--count=50"
+            : mode.endsWith("preview")
+              ? "--check-coverage"
+              : "--continuous",
+          ...(mode.startsWith("recover") ? ["--bootstrap-from-end"] : []),
           "--skip-embeddings",
           "--skip-metadata",
         ],
@@ -39,6 +54,28 @@ for (const mode of ["success", "preview", "page", "lost"]) {
       );
       const output = run.stdout + run.stderr;
       assert.doesNotMatch(output, /sensitive/);
+      if (mode === "checkpoint") {
+        assert.equal(run.status, 1, output);
+        assert.doesNotMatch(output, /WRITE/);
+        assert.match(output, /FEED_GAP stage=load_checkpoint/);
+        assert.match(output, /SYNC_RESULT status=failed stage=load_checkpoint/);
+        return;
+      }
+      if (mode === "manual") {
+        assert.equal(run.status, 0, output);
+        assert.match(output, /SEED 50 50 true count:50/);
+        return;
+      }
+      if (mode.startsWith("recover")) {
+        assert.doesNotMatch(output, /WRITE (tweets|tweet_interactions|links)/);
+        assert.equal(run.status, mode === "recover-missing" ? 1 : 0, output);
+        if (mode === "recover") {
+          assert.match(output, /COMMIT continuous 4 7 true true 0 211/);
+        } else {
+          assert.doesNotMatch(output, /WRITE/);
+        }
+        return;
+      }
       if (mode !== "success") assert.doesNotMatch(output, /WRITE sync_state/);
       if (mode === "preview" || mode === "page")
         assert.doesNotMatch(output, /WRITE/);

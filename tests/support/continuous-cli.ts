@@ -5,6 +5,7 @@ import { accountKey } from "../../src/process/continuity.js";
 const mode = process.env.TEST_CONTINUITY;
 if (!mode || process.env.SUPABASE_URL !== "https://db.invalid")
   throw new Error("Fixture only");
+const recover = mode.startsWith("recover");
 const sequence = (n: number, offset = 1) =>
   Array.from({ length: n }, (_, i) => String(i + offset));
 const previous = {
@@ -50,7 +51,23 @@ globalThis.fetch = (async (input, init) => {
     entries.push({
       content: { cursorType: "Bottom", value: String(cursor + 20) },
     });
-    const timeline = { instructions: [{ entries }] };
+    const timeline: { instructions: any[] } = { instructions: [{ entries }] };
+    if (recover) {
+      table.tweet_interactions.push(
+        ...data.slice(cursor, cursor + 20).map((tweet_id) => ({
+          tweet_id,
+          interaction_type: likes ? "like" : "bookmark",
+        })),
+      );
+      if (cursor + 20 >= data.length) {
+        entries.pop();
+        if (mode === "recover-missing" && likes) table.tweet_interactions.pop();
+        timeline.instructions.push({
+          type: "TimelineTerminateTimeline",
+          direction: "Bottom",
+        });
+      }
+    }
     return Response.json({
       data: likes
         ? { user: { result: { timeline: { timeline } } } }
@@ -63,6 +80,16 @@ globalThis.fetch = (async (input, init) => {
     const body = JSON.parse(String(init.body));
     if (name === "sync_state") {
       const m = body.metadata;
+      if (mode === "manual") {
+        console.log(
+          "SEED",
+          m.coverage_seed.bookmark.length,
+          m.coverage_seed.like.length,
+          m.coverage_seed.account === accountKey("42"),
+          m.fetch_mode,
+        );
+        return new Response(null, { status: 201 });
+      }
       console.log(
         "COMMIT",
         m.fetch_mode,
@@ -80,6 +107,23 @@ globalThis.fetch = (async (input, init) => {
     return new Response(null, { status: 201 });
   }
   if (name === "sync_state") {
+    if (mode === "checkpoint")
+      return Response.json({ message: "sensitive" }, { status: 403 });
+    if (recover) {
+      if (url.searchParams.get("metadata->>fetch_mode") === "eq.continuous")
+        return Response.json([]);
+      if (
+        url.searchParams.get("metadata->fetched_likes") !== "gt.0" ||
+        url.searchParams.get("metadata->fetched_bookmarks") !== "gt.0"
+      )
+        throw new Error("Missing feed checks");
+      return Response.json([
+        {
+          last_sync_at: "2026-03-01T10:00:00Z",
+          metadata: { fetched_bookmarks: 50, fetched_likes: 50 },
+        },
+      ]);
+    }
     if (url.searchParams.get("metadata->>fetch_mode") !== "eq.continuous")
       throw new Error("Wrong checkpoint filter");
     return Response.json([{ metadata: { continuity: previous } }]);

@@ -43,13 +43,16 @@ export async function collectUntilOverlap<T extends { id: string }>(
   previous: string[],
   maxPages: number,
   fetch: (cursor?: string) => Promise<FeedPage<T>>,
+  fromEnd = false,
 ): Promise<{
   tweets: T[];
   pages: number;
   anchors: string[];
   reason: "overlap" | "end";
 }> {
-  if (!validIds(previous, 50)) throw new CoverageGap("Missing feed anchors");
+  if (fromEnd ? previous.length !== 0 : !validIds(previous, 50)) {
+    throw new CoverageGap("Missing or incompatible feed anchors");
+  }
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > PAGE_LIMIT) {
     throw new CoverageGap("Invalid page limit");
   }
@@ -59,7 +62,9 @@ export async function collectUntilOverlap<T extends { id: string }>(
   const tweets: T[] = [];
   let cursor: string | undefined;
   let consecutive = 0;
-  const enough = Math.min(OVERLAP, known.size);
+  const enough = fromEnd
+    ? Number.POSITIVE_INFINITY
+    : Math.min(OVERLAP, known.size);
   const covered = (pages: number, reason: "overlap" | "end") => ({
     tweets,
     pages,
@@ -125,20 +130,28 @@ function readRows(result: {
 export async function loadContinuity(
   userId: string,
   client: WriteClient = getSupabaseClient(),
+  fromEnd = false,
 ): Promise<{ previous: Checkpoint; bootstrap: boolean }> {
   const account = accountKey(userId);
-  const last = async (mode: string) =>
-    readRows(
-      await client
-        .from("sync_state")
-        .select("last_sync_at,metadata,error_message")
-        .eq("sync_type", "bird")
-        .eq("metadata->>fetch_mode", mode)
-        .order("id", { ascending: false })
-        .limit(1),
-    )[0];
+  const last = async (mode: string) => {
+    let query = client
+      .from("sync_state")
+      .select("last_sync_at,metadata,error_message")
+      .eq("sync_type", "bird")
+      .eq("metadata->>fetch_mode", mode);
+    if (mode === "count:50") {
+      // Filter before limiting so single-feed and failed runs cannot hide a valid seed.
+      query = query
+        .is("error_message", null)
+        .gt("metadata->fetched_bookmarks", 0)
+        .gt("metadata->fetched_likes", 0);
+    }
+    return readRows(await query.order("id", { ascending: false }).limit(1))[0];
+  };
   const saved = await last("continuous");
   if (saved) {
+    if (fromEnd)
+      throw new CoverageGap("Cannot replace an established checkpoint");
     const previous = saved.metadata?.continuity;
     if (previous?.account !== account)
       throw new CoverageGap("Wrong checkpoint account");
@@ -162,6 +175,28 @@ export async function loadContinuity(
     !Number.isFinite(Date.parse(baseline.last_sync_at))
   ) {
     throw new CoverageGap("Missing completed baseline");
+  }
+  // New two-feed manual runs persist their own immutable membership. An
+  // unrelated --all refresh of synced_at cannot erase those anchors.
+  if ("coverage_seed" in (baseline.metadata ?? {})) {
+    const previous = baseline.metadata.coverage_seed;
+    if (previous?.account !== account)
+      throw new CoverageGap("Wrong seed account");
+    if (
+      !validIds(previous.bookmark, 50) ||
+      !validIds(previous.like, 50) ||
+      previous.bookmark.length !== baseline.metadata.fetched_bookmarks ||
+      previous.like.length !== baseline.metadata.fetched_likes
+    ) {
+      throw new CoverageGap("Invalid baseline seed");
+    }
+    if (fromEnd) throw new CoverageGap("Cannot replace an established seed");
+    return { previous, bootstrap: true };
+  }
+  if (fromEnd) {
+    // Recovery for legacy stores where even the last completed run's
+    // timestamps were overwritten. The caller must scan and verify both full feeds.
+    return { previous: { account, bookmark: [], like: [] }, bootstrap: true };
   }
   const seed = async (kind: InteractionType): Promise<string[]> => {
     const count = baseline.metadata?.["fetched_" + kind + "s"];
@@ -202,6 +237,14 @@ export async function saveInteractions(
   const result = bootstrap
     ? { ...(await insertMissingTweetInteractions(rows, client)), updated: 0 }
     : await upsertTweetInteractions(rows, client);
+  await verifyInteractions(rows, client);
+  return result;
+}
+
+export async function verifyInteractions(
+  rows: TweetInteraction[],
+  client: WriteClient = getSupabaseClient(),
+): Promise<void> {
   // Upsert skips absent parents. Verify the actual pairs before committing
   // either window, including a tweet that occurs in both feeds.
   for (let i = 0; i < rows.length; i += 100) {
@@ -224,5 +267,4 @@ export async function saveInteractions(
       throw new CoverageGap("Feed write incomplete");
     }
   }
-  return result;
 }
