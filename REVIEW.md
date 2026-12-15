@@ -19,7 +19,7 @@ Everything else is a nit.
 | Boundary | Where | What has to stay true |
 |---|---|---|
 | Feed continuity and anchors | `src/process/continuity.ts` | Anchors advance only after confirmed overlap or explicit end-of-feed; gaps throw `CoverageGap` and preserve the prior window. |
-| Sync orchestration and transport | `scripts/sync-from-bird.ts`, `src/utils/resilient-fetch.ts` | Every network request and body read has a bounded timeout and retry cap; partial failures never mark a run complete. |
+| Sync orchestration and transport | `scripts/sync-from-bird.ts`, `src/utils/resilient-fetch.ts` | Every network request and body read has a bounded timeout and retry cap; capture and persistence failures never mark a run complete (non-fatal link-metadata or embedding warnings stay separate from capture success). |
 | Persistence and retries | `src/utils/supabase.ts`, `src/process/tweets.ts`, `src/process/links.ts` | Writes remain chunked and idempotent so rerunning after any mid-batch timeout produces the same final tables. |
 | MCP server surface | `mcp-server/index.ts` | Read-only search tools expose no credentials or write mutations. |
 | Scheduled launchd wrapper | `scripts/scheduled-sync.sh` | Non-zero exit codes propagate clearly and never silently swallow sync failures. |

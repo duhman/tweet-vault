@@ -90,10 +90,16 @@ test("property: collectUntilOverlap recovers every new item when >= min(8, len) 
 
     assert.equal(result.reason, "overlap", `seed=${seed}: expected overlap`);
     const returnedIds = result.tweets.map((t) => t.id);
+    const expectedFeedIds = fullFeed.map((t) => t.id);
     assert.equal(
       new Set(returnedIds).size,
       returnedIds.length,
       `seed=${seed}: duplicate tweet ids returned`,
+    );
+    assert.deepEqual(
+      returnedIds,
+      expectedFeedIds.slice(0, returnedIds.length),
+      `seed=${seed}: returned tweets must preserve exact feed prefix order`,
     );
     for (const item of newItems) {
       assert.ok(
@@ -101,15 +107,11 @@ test("property: collectUntilOverlap recovers every new item when >= min(8, len) 
         `seed=${seed}: dropped new item ${item.id}`,
       );
     }
-    assert.equal(
-      result.anchors.length,
-      Math.min(20, result.tweets.length),
-      `seed=${seed}: unexpected anchor window size`,
-    );
+    const expectedAnchors = expectedFeedIds.slice(0, Math.min(20, returnedIds.length));
     assert.deepEqual(
       result.anchors,
-      returnedIds.slice(0, 20),
-      `seed=${seed}: anchors must mirror newest collected items`,
+      expectedAnchors,
+      `seed=${seed}: anchors must mirror newest items from the source feed in exact order`,
     );
   }
 });
@@ -118,16 +120,26 @@ test("property: collectUntilOverlap throws CoverageGap when overlap is destroyed
   const SEEDS = 100;
   for (let seed = 1; seed <= SEEDS; seed++) {
     const rng = mulberry32(seed * 104729);
-    const prevLen = randInt(rng, 9, 20);
+    const prevLen = randInt(rng, 14, 20);
     const previous = Array.from({ length: prevLen }, (_, i) => String(10000 - i));
 
-    // Interleave at most 3 known items between unknown items so consecutive never hits 8
+    // Include >= 8 total known IDs (including explicit 7-consecutive + unknown + 7-consecutive
+    // blocks on even seeds) so neither non-consecutive counting nor threshold < 8 can pass.
     const feed: Array<{ id: string }> = [];
     let nextNew = 30000;
-    for (let i = 0; i < randInt(rng, 10, 28); i++) {
-      if (i % 4 === 0 && i / 4 < prevLen) {
-        feed.push({ id: previous[Math.floor(i / 4)] });
-      } else {
+    if (seed % 2 === 0) {
+      for (let i = 0; i < randInt(rng, 1, 5); i++) feed.push({ id: String(nextNew++) });
+      for (let i = 0; i < 7; i++) feed.push({ id: previous[i] });
+      feed.push({ id: String(nextNew++) });
+      for (let i = 7; i < 14; i++) feed.push({ id: previous[i] });
+      feed.push({ id: String(nextNew++) });
+    } else {
+      let knownUsed = 0;
+      while (knownUsed < 10) {
+        const runLen = Math.min(randInt(rng, 1, 7), 10 - knownUsed);
+        for (let r = 0; r < runLen; r++) {
+          feed.push({ id: previous[knownUsed++] });
+        }
         feed.push({ id: String(nextNew++) });
       }
     }
