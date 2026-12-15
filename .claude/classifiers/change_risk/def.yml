@@ -1,0 +1,11 @@
+version: 1
+description: "Rate risk of shipping a tweet-vault change"
+model: opus
+prompt: |
+  Rate how risky this change is to ship for tweet-vault.
+  high: it modifies feed continuity or checkpoint logic (src/process/continuity.ts), sync transport or retries (scripts/sync-from-bird.ts, src/utils/resilient-fetch.ts), Supabase write batching or migrations (src/utils/supabase.ts, supabase/), scheduled-sync.sh, MCP server auth/tools (mcp-server/), or review/approval policy files (REVIEW.md, .claude/).
+  medium: it changes tweet/link/embedding processing, CLI behavior, health formatting, or runtime dependencies outside high-risk boundaries.
+  low: it changes only tests, documentation, or non-runtime comments.
+  When two ratings fit, pick the higher.
+outputs:
+  risk: { type: ordinal, values: [low, medium, high] }
