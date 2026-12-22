@@ -92,6 +92,33 @@ function chunk<T>(items: T[], size: number): T[][] {
   return result;
 }
 
+// True for null, "" and containers that hold nothing else. 0 and false are values.
+export function isEmptyValue(value: unknown): boolean {
+  return (
+    value == null ||
+    value === "" ||
+    (typeof value === "object" && Object.values(value).every(isEmptyValue))
+  );
+}
+
+// `next` wins wherever it has a value. Its gaps keep the value from `base`.
+export function mergePresent<T extends object>(base: T, next: T): T {
+  const present = Object.entries(next).filter(([, v]) => !isEmptyValue(v));
+  return { ...base, ...Object.fromEntries(present) };
+}
+
+// A bulk upsert writes every column that any row in the statement has, and
+// null where a row lacks it. Rows with the same columns therefore share a
+// statement, so a column a row lacks keeps its stored value.
+function groupByColumns<T extends object>(rows: T[]): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = Object.keys(row).sort().join();
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups.values()];
+}
+
 export function withHttpStatus(error: any, status?: number): any {
   if (
     error != null &&
@@ -194,22 +221,23 @@ export function getSupabaseClient(): any {
   return supabaseClient;
 }
 
-async function getExistingTweetIds(
+async function getExistingTweets(
   tweetIds: string[],
   supabase: WriteClient,
-): Promise<Set<string>> {
-  const existing = new Set<string>();
+  columns = "tweet_id",
+): Promise<Map<string, Pick<Tweet, "metrics">>> {
+  const existing = new Map<string, Pick<Tweet, "metrics">>();
 
   for (const idChunk of chunk(tweetIds, INTERACTION_CHUNK_SIZE)) {
     const result = await supabase
       .from("tweets")
-      .select("tweet_id")
+      .select(columns)
       .in("tweet_id", idChunk);
 
     const failure = extractSupabaseError(result);
     if (failure) throw failure;
     for (const row of result.data ?? []) {
-      if (row.tweet_id) existing.add(row.tweet_id);
+      if (row.tweet_id) existing.set(row.tweet_id, row);
     }
   }
 
@@ -234,30 +262,51 @@ export async function upsertTweets(
 
   const deduped = new Map<string, Tweet>();
   for (const tweet of tweets) {
-    deduped.set(tweet.tweet_id, tweet);
+    const earlier = deduped.get(tweet.tweet_id);
+    deduped.set(tweet.tweet_id, {
+      ...mergePresent(earlier ?? tweet, tweet),
+      metrics: mergePresent(earlier?.metrics ?? {}, tweet.metrics ?? {}),
+    });
   }
 
   const normalizedTweets = [...deduped.values()];
   const tweetIds = normalizedTweets.map((tweet) => tweet.tweet_id);
-  const existingBefore = await getExistingTweetIds(tweetIds, supabase);
+  const existingBefore = await getExistingTweets(
+    tweetIds,
+    supabase,
+    "tweet_id,metrics",
+  );
   const now = new Date().toISOString();
 
   const payload = normalizedTweets.map((tweet) => ({
     tweet_id: tweet.tweet_id,
     author_username: tweet.author_username,
-    author_name: tweet.author_name ?? null,
-    author_profile_image: tweet.author_profile_image ?? null,
     content: tweet.content,
-    created_at: tweet.created_at ?? null,
-    media_urls: tweet.media_urls ?? null,
-    metrics: tweet.metrics ?? null,
-    raw_data: tweet.raw_data ?? null,
     fetched_at: tweet.fetched_at ?? now,
+    // Optional columns are left out when this read has no value for them.
+    ...mergePresent(
+      {},
+      {
+        author_name: tweet.author_name,
+        author_profile_image: tweet.author_profile_image,
+        created_at: tweet.created_at,
+        media_urls: tweet.media_urls,
+        metrics: isEmptyValue(tweet.metrics)
+          ? undefined
+          : mergePresent(
+              existingBefore.get(tweet.tweet_id)?.metrics ?? {},
+              tweet.metrics ?? {},
+            ),
+        raw_data: tweet.raw_data,
+      },
+    ),
   }));
 
-  await writeInBatches("tweets", payload, TWEET_CHUNK_SIZE, (batch) =>
-    supabase.from("tweets").upsert(batch, { onConflict: "tweet_id" }),
-  );
+  for (const group of groupByColumns(payload)) {
+    await writeInBatches("tweets", group, TWEET_CHUNK_SIZE, (batch) =>
+      supabase.from("tweets").upsert(batch, { onConflict: "tweet_id" }),
+    );
+  }
 
   const added = tweetIds.filter((id) => !existingBefore.has(id));
   const updated = tweetIds.filter((id) => existingBefore.has(id));
@@ -354,7 +403,7 @@ async function writeTweetInteractions(
 
   const normalized = [...deduped.values()];
   const tweetIds = [...new Set(normalized.map((item) => item.tweet_id))];
-  const existingTweets = await getExistingTweetIds(tweetIds, supabase);
+  const existingTweets = await getExistingTweets(tweetIds, supabase);
   const filtered = normalized.filter((item) => existingTweets.has(item.tweet_id));
 
   if (filtered.length === 0) {
@@ -393,22 +442,26 @@ async function writeTweetInteractions(
     const payload = rows.map((interaction) => ({
       tweet_id: interaction.tweet_id,
       interaction_type: interaction.interaction_type,
-      interaction_at: interaction.interaction_at ?? null,
+      ...(interaction.interaction_at
+        ? { interaction_at: interaction.interaction_at }
+        : {}),
       source: interaction.source ?? "bird",
       metadata: interaction.metadata ?? {},
       synced_at: interaction.synced_at ?? new Date().toISOString(),
     }));
 
-    await writeInBatches(
-      "tweet_interactions",
-      payload,
-      INTERACTION_CHUNK_SIZE,
-      (batch) =>
-        supabase.from("tweet_interactions").upsert(batch, {
-          onConflict: "tweet_id,interaction_type",
-          ignoreDuplicates: !refreshStored,
-        }),
-    );
+    for (const group of groupByColumns(payload)) {
+      await writeInBatches(
+        "tweet_interactions",
+        group,
+        INTERACTION_CHUNK_SIZE,
+        (batch) =>
+          supabase.from("tweet_interactions").upsert(batch, {
+            onConflict: "tweet_id,interaction_type",
+            ignoreDuplicates: !refreshStored,
+          }),
+      );
+    }
   }
 
   return { inserted, updated };

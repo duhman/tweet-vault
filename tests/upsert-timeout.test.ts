@@ -161,6 +161,50 @@ test("retries a timed-out interaction batch as two halves", async () => {
   assert.deepEqual(result, { inserted: 25, updated: 0 });
 });
 
+test("a mixed batch neither clears stored values nor drops fields of a duplicate", async () => {
+  const stub = stubClient();
+  const rich = {
+    author_username: "alice",
+    author_profile_image: "https://example.com/a.png",
+    content: "stored",
+    created_at: "2026-01-01T00:00:00.000Z",
+    raw_data: { stored: true },
+    metrics: { likes: 1, quotes: 2 },
+  };
+  await upsertTweets(
+    ["1", "2"].map((tweet_id) => ({ ...rich, tweet_id })),
+    stub.client,
+  );
+  const sparse = { author_username: "alice", content: "new", media_urls: [] };
+  await upsertTweets(
+    [
+      { ...sparse, tweet_id: "1", metrics: { likes: 0 } },
+      { ...sparse, tweet_id: "2", raw_data: { stored: false } },
+      { ...sparse, tweet_id: "3", created_at: rich.created_at },
+      { ...sparse, tweet_id: "3" },
+    ],
+    stub.client,
+  );
+  const row = (id: string) => {
+    const { fetched_at, ...values } = stub.tables.tweets.get(id)!;
+    assert.ok(fetched_at);
+    return values;
+  };
+  assert.deepEqual(row("1"), {
+    ...rich,
+    tweet_id: "1",
+    content: "new",
+    metrics: { likes: 0, quotes: 2 },
+  });
+  assert.deepEqual(row("2"), {
+    ...rich,
+    tweet_id: "2",
+    content: "new",
+    raw_data: { stored: false },
+  });
+  assert.equal(row("3").created_at, rich.created_at);
+});
+
 test("every write names the unique columns as its conflict target", async () => {
   const stub = stubClient();
 

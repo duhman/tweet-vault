@@ -1,0 +1,65 @@
+{
+  "__typename": "TweetWithVisibilityResults",
+  "limitedActionResults": {
+    "limited_actions": [
+      {
+        "action": "REDACTED",
+        "prompt": {
+          "__typename": "CtaLimitedActionPrompt",
+          "cta_type": "REDACTED",
+          "headline": { "entities": [], "text": "REDACTED" },
+          "subtext": { "entities": [], "text": "REDACTED" }
+        }
+      }
+    ]
+  },
+  "tweet": {
+    "core": {
+      "user_results": {
+        "result": {
+          "__typename": "User",
+          "core": {
+            "created_at": "Thu Jan 01 00:00:00 +0000 2026",
+            "name": "Redacted",
+            "screen_name": "redacted"
+          },
+          "id": "REDACTED",
+          "legacy": { "description": "REDACTED", "entities": {} },
+          "rest_id": "1"
+        }
+      }
+    },
+    "edit_control": {
+      "edit_tweet_ids": ["10"],
+      "editable_until_msecs": "0",
+      "edits_remaining": "5",
+      "is_edit_eligible": false
+    },
+    "legacy": {
+      "bookmark_count": 0,
+      "bookmarked": false,
+      "conversation_control": {
+        "conversation_owner_results": { "result": { "__typename": "User", "core": {} } },
+        "policy": "REDACTED"
+      },
+      "conversation_id_str": "10",
+      "created_at": "Thu Jan 01 00:00:00 +0000 2026",
+      "display_text_range": [0, 8],
+      "entities": {},
+      "favorite_count": 0,
+      "favorited": true,
+      "full_text": "REDACTED",
+      "id_str": "10",
+      "is_quote_status": false,
+      "lang": "en",
+      "quote_count": 0,
+      "reply_count": 0,
+      "retweet_count": 0,
+      "retweeted": false,
+      "user_id_str": "1"
+    },
+    "rest_id": "10",
+    "unmention_data": {},
+    "views": { "count": "0", "state": "EnabledWithCount" }
+  }
+}
