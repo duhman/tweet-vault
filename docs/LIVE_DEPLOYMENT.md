@@ -27,7 +27,7 @@ processing paths.
 
 `tweet-vault-sync` is the acquisition function and a backup for the local sync. It reads one page of the newest X bookmarks (100 by default) and adds what is missing: the post, its links, and one `bookmark` row in `tweet_interactions` for every post it could read, including posts that were already stored. It never changes a stored post, link or interaction, apart from filling in missing post embeddings (20 per run by default). It does not read likes, and it does not follow older pages.
 
-Its interactions carry `source = 'tweet-vault-sync/bookmarks'`. The local sync keeps its own checkpoints, so these rows do not make it stop early. When the local sync later reads the same bookmark, it sets the source to `bird/bookmarks`.
+Its interactions carry `source = 'tweet-vault-sync/bookmarks'`. The local sync keeps its own checkpoints, so these rows do not make it stop early. When the local sync later reads the same bookmark, a regular run sets the source to `bird/bookmarks`.
 
 Each run writes one `sync_state` row, also when X refuses the request. `error_message` is null only when everything was saved. Otherwise it lists fixed labels such as `post_unparsed x2`, `tweet_insert_57014`, `timeline_not_recognised` or `x_http_403`, and the HTTP reply is 500. Labels never contain provider replies, database messages or credentials. `metadata` holds the counts (`fetched_count`, `unparsed_count`, `unavailable_count`, `tweets_added`, `interactions_added`, `errors_count`). pg_cron only reports that the request was sent, so check `sync_state`:
 

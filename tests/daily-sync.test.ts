@@ -308,6 +308,13 @@ test("process-tweets keeps database messages out of its records", async () => {
   assert.deepEqual(reply.errors, ["Failed to update tweet 1: 57014"]);
 });
 
+test("process-tweets does not repeat a wrong provider setting", async () => {
+  const env = { ...ENV, EMBEDDING_PROVIDER: "SECRET-pasted-key" };
+  const { status, reply } = await runFunction("process-tweets", { db: memoryDb(), env, fetch: embedded });
+  assert.equal(status, 500);
+  assert.deepEqual(reply, { error: "embedding_not_configured" });
+});
+
 // The local sync finds known posts through the anchors in its own sync_state
 // row. Only the first run of an old store reads tweet_interactions instead.
 const account = accountKey("42");

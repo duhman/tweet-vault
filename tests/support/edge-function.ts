@@ -121,22 +121,24 @@ export function memoryDb(tables: Record<string, Row[]> = {}) {
 const handlers = new Map<string, Handler>();
 let env: Record<string, string> = {};
 let client: unknown;
+let served: Handler | undefined;
+
+const globals = {
+  Deno: {
+    env: { get: (key: string) => env[key] },
+    serve: (handler: Handler) => void (served = handler),
+  },
+  stubCreateClient: () => client,
+};
 
 async function load(name: string): Promise<Handler> {
   const known = handlers.get(name);
   if (known) return known;
   const dir = mkdtempSync(join(tmpdir(), "edge-function-"));
-  let handler: Handler | undefined;
-  Object.assign(globalThis, {
-    Deno: {
-      env: { get: (key: string) => env[key] },
-      serve: (h: Handler) => (handler = h),
-    },
-    stubCreateClient: () => client,
-  });
+  served = undefined;
   try {
     const source = readFileSync(join(root, "supabase/functions", name, "index.ts"), "utf8")
-      .replace(/import \{ createClient \} from "https:[^"]+";/, "const createClient = globalThis.stubCreateClient;")
+      .replace(/import \{ createClient \} from "https:[^"]+";/, "const createClient = (...args) => globalThis.stubCreateClient(...args);")
       .replaceAll('"../../../shared/', `"${pathToFileURL(root).href}shared/`);
     assert.doesNotMatch(source, /from "https:/);
     const file = join(dir, "index.ts");
@@ -145,9 +147,9 @@ async function load(name: string): Promise<Handler> {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  assert.ok(handler, "the function did not call Deno.serve");
-  handlers.set(name, handler);
-  return handler;
+  assert.ok(served, "the function did not call Deno.serve");
+  handlers.set(name, served);
+  return served;
 }
 
 // Every credential, provider body and database message in these tests contains
@@ -161,7 +163,7 @@ export async function runFunction(
     body?: unknown;
   },
 ): Promise<{ status: number; reply: any; state: any }> {
-  const handler = await load(name);
+  Object.assign(globalThis, globals);
   env = options.env;
   client = options.db.client;
   const original = { fetch: globalThis.fetch, log: console.log, error: console.error };
@@ -173,6 +175,7 @@ export async function runFunction(
   globalThis.fetch = (async (input: any, init?: RequestInit) =>
     options.fetch(new URL(String(input)), init)) as typeof fetch;
   try {
+    const handler = await load(name);
     const response = await handler(
       new Request("https://db.invalid/functions/v1/" + name, {
         method: "POST",
@@ -185,6 +188,7 @@ export async function runFunction(
     assert.doesNotMatch(logs.join("\n") + text + JSON.stringify(states), /SECRET/);
     return { status: response.status, reply: JSON.parse(text), state: states.at(-1) };
   } finally {
+    for (const key of Object.keys(globals)) delete (globalThis as any)[key];
     globalThis.fetch = original.fetch;
     console.log = original.log;
     console.error = original.error;

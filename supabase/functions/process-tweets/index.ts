@@ -58,6 +58,7 @@ Deno.serve(async (req) => {
     return new Response("ok", { headers: corsHeaders });
   }
 
+  let configured = false;
   try {
     const authHeader = req.headers.get("Authorization");
     if (!authHeader?.startsWith("Bearer ")) {
@@ -78,6 +79,7 @@ Deno.serve(async (req) => {
       GOOGLE_API_KEY: Deno.env.get("GOOGLE_API_KEY") || undefined,
       GEMINI_API_KEY: Deno.env.get("GEMINI_API_KEY") || undefined,
     });
+    configured = true;
     const embeddingProvider = embeddingConfig.name;
     const embeddingMetadata = getEmbeddingProviderMetadata(embeddingProvider);
 
@@ -257,9 +259,9 @@ Deno.serve(async (req) => {
     return new Response(JSON.stringify(result), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return new Response(JSON.stringify({ error: message }), {
+  } catch {
+    const error = configured ? "processing_failed" : "embedding_not_configured";
+    return new Response(JSON.stringify({ error }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
