@@ -60,6 +60,15 @@ for (const mode of [
   "envelope-middle",
   "envelope-final",
   "envelope-first-bookmark",
+  "unread-first-replace",
+  "unread-middle-replace",
+  "unread-final-replace",
+  "unread-first-replace-bookmark",
+  "unread-middle-odd",
+  "unread-first-pin",
+  "unread-middle-module",
+  "unread-final-future",
+  "unread-all-cursors",
   "lost",
   "manual",
   "recover",
@@ -132,15 +141,22 @@ for (const mode of [
         assert.match(output, /SYNC_RESULT status=ok/);
         return;
       }
-      if (mode !== "success") assert.doesNotMatch(output, /WRITE sync_state/);
+      if (mode !== "success" && mode !== "unread-all-cursors")
+        assert.doesNotMatch(output, /WRITE sync_state/);
       if (mode === "preview" || mode === "unparsed-preview")
         assert.doesNotMatch(output, /WRITE/);
-      if (mode.startsWith("envelope")) {
+      if (mode === "unread-all-cursors") {
+        assert.equal(run.status, 0, output);
+        assert.match(output, /COMMIT continuous 3 7 true true 136 187/);
+        assert.doesNotMatch(output, /FEED_UNPARSED|FEED_UNAVAILABLE/);
+        return;
+      }
+      if (mode.startsWith("envelope") || mode.startsWith("unread")) {
         const feed = mode.endsWith("bookmark") ? "bookmark" : "like";
         assert.equal(run.status, 1, output);
         assert.ok(
           output.includes(
-            `FEED_UNPARSED feed=${feed} count=1 reasons=unknown_format\n`,
+            `FEED_UNPARSED feed=${feed} count=1 reasons=${mode.startsWith("unread") ? "unread_position" : "unknown_format"}\n`,
           ),
           output,
         );
@@ -231,8 +247,8 @@ test("a partial save and its retry keep richer stored values and merge both copi
   try {
     const rich = {
       tweet_id: "5",
-      author_username: "old",
-      author_name: "old",
+      author_username: "test",
+      author_name: "Stored Name",
       author_profile_image: "https://example.com/a.png",
       content: "old",
       created_at: "2025-01-01T00:00:00.000Z",
@@ -242,6 +258,7 @@ test("a partial save and its retry keep richer stored values and merge both copi
     };
     // Post 6 is read without a date from both feeds.
     const undated = { ...rich, tweet_id: "6" };
+    const renamed = { ...rich, tweet_id: "7" };
     const interaction = {
       tweet_id: "6",
       interaction_type: "bookmark",
@@ -250,7 +267,7 @@ test("a partial save and its retry keep richer stored values and merge both copi
     writeFileSync(
       join(cwd, "tables.json"),
       JSON.stringify({
-        tweets: [rich, undated],
+        tweets: [rich, undated, renamed],
         tweet_interactions: [interaction],
       }),
     );
@@ -270,23 +287,26 @@ test("a partial save and its retry keep richer stored values and merge both copi
         assert.ok(fetched_at);
         return row;
       };
-      const fresh = { author_username: "test", author_name: "test" };
       assert.deepEqual(
         post("5"),
         {
           ...rich,
-          ...fresh,
+          // Only the bookmark carries a name. The like must not replace it.
+          author_name: "Real Name",
           content: "longer test",
           created_at: "2026-01-01T00:00:00.000Z",
           metrics: { likes: 9, quotes: 7 },
         },
         mode,
       );
+      // X sends no name for post 6, so the stored name stays.
+      assert.deepEqual(post("6"), { ...undated, content: "test" }, mode);
       assert.deepEqual(
-        post("6"),
-        { ...undated, ...fresh, content: "test" },
+        post("7"),
+        { ...renamed, author_name: "test", content: "test" },
         mode,
       );
+      assert.equal("author_name" in post("8"), false, mode);
       const at = (id: string, kind: string) =>
         stored.tweet_interactions.find(
           (r) => r.tweet_id === id && r.interaction_type === kind,

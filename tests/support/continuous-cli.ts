@@ -84,21 +84,26 @@ globalThis.fetch = (async (input, init) => {
           __typename: "TweetWithVisibilityResults",
           tweet: post.result,
         };
-      else if (post)
+      else if (post) {
+        post.result.core.user_results.result.legacy.name = "Real Name";
         Object.assign(post.result.legacy, {
           full_text: "longer test",
           created_at: "Thu Jan 01 00:00:00 +0000 2026",
           favorite_count: 9,
         });
+      }
+      // For post 7, X itself sends a name that equals the username.
+      const named = entries.find(
+        (e) => e.content.itemContent.tweet_results.result.rest_id === "7",
+      )?.content.itemContent.tweet_results.result;
+      if (named) named.core.user_results.result.legacy.name = "test";
     }
     // The post sits in tweet_results itself, without a nested result.
-    const envelopeAt = { first: 0, middle: 60, final: 120 }[
-      mode.split("-")[1]
-    ];
+    const pageCursor = { first: 0, middle: 60, final: 120 }[mode.split("-")[1]];
     if (
       mode.startsWith("envelope") &&
       likes !== mode.endsWith("bookmark") &&
-      cursor === envelopeAt
+      cursor === pageCursor
     )
       entries.unshift({
         content: {
@@ -118,6 +123,54 @@ globalThis.fetch = (async (input, init) => {
       content: { cursorType: "Bottom", value: String(cursor + 20) },
     });
     const timeline: { instructions: any[] } = { instructions: [{ entries }] };
+    // Instructions other than an entry list, which Bird does not read.
+    const itemContent = {
+      __typename: "TimelineTweet",
+      tweet_results: {
+        result: {
+          __typename: "Tweet",
+          rest_id: "42000",
+          legacy: { full_text: "sensitive" },
+        },
+      },
+    };
+    const cursorItem = {
+      __typename: "TimelineTimelineCursor",
+      cursorType: "Top",
+      value: "sensitive",
+    };
+    const unread: Record<string, any> = {
+      replace: { type: "TimelineReplaceEntry", entry: { content: { itemContent } } },
+      pin: { type: "TimelinePinEntry", entry: { content: { itemContent } } },
+      // A post in a format that has no tweet_results at all.
+      odd: {
+        type: "TimelineReplaceEntry",
+        entry: { content: { tweet: { rest_id: "42000" } } },
+      },
+      module: {
+        type: "TimelineAddToModule",
+        moduleItems: [{ item: { itemContent } }],
+      },
+      future: { type: "TimelineFuture", nested: [{ slot: { itemContent } }] },
+      cursors: [
+        { type: "TimelineReplaceEntry", entry: { content: cursorItem } },
+        {
+          type: "TimelineReplaceEntry",
+          entry: { content: { itemContent: cursorItem } },
+        },
+        {
+          type: "TimelineAddToModule",
+          moduleItems: [{ item: { itemContent: cursorItem } }],
+        },
+        { type: "TimelineClearCache" },
+      ],
+    };
+    if (
+      mode.startsWith("unread") &&
+      likes !== mode.endsWith("bookmark") &&
+      (mode.includes("cursors") || cursor === pageCursor)
+    )
+      timeline.instructions.push(...[unread[mode.split("-")[2]]].flat());
     if (recover) {
       table.tweet_interactions.push(
         ...data.slice(cursor, cursor + 20).map((tweet_id) => ({

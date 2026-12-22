@@ -736,6 +736,16 @@ function toExportedTweet(tweet: TweetData): object {
   };
 }
 
+// Bird fills in the username when X sends no display name. Read the name from
+// the raw post, and leave it empty when there is none, so that a stored name
+// is kept. The raw post is used for this only and is not stored.
+function withSourceName({ _raw, ...tweet }: TweetData): TweetData {
+  if (!_raw) return tweet;
+  const user = (_raw as any).core?.user_results?.result;
+  const name = user?.legacy?.name || user?.core?.name || "";
+  return { ...tweet, author: { ...tweet.author, name } };
+}
+
 export async function fetchTimeline(
   client: TwitterClient,
   kind: InteractionType,
@@ -753,15 +763,17 @@ export async function fetchTimeline(
       ? await timelineClient.getAllBookmarks({
           maxPages: options.maxPages,
           cursor: options.cursor,
+          includeRaw: true,
         })
-      : await timelineClient.getBookmarks(options.count);
+      : await timelineClient.getBookmarks(options.count, { includeRaw: true });
   } else {
     result = options.fetchAll
       ? await timelineClient.getAllLikes({
           maxPages: options.maxPages,
           cursor: options.cursor,
+          includeRaw: true,
         })
-      : await timelineClient.getLikes(options.count);
+      : await timelineClient.getLikes(options.count, { includeRaw: true });
   }
 
   if (!result.success) {
@@ -790,7 +802,7 @@ export async function fetchTimeline(
 
   return {
     kind,
-    tweets: result.tweets,
+    tweets: result.tweets.map(withSourceName),
     nextCursor: result.nextCursor,
   };
 }
@@ -811,16 +823,39 @@ function feedInstructions(payload: any, kind: InteractionType): any {
     : payload?.data?.user?.result?.timeline?.timeline?.instructions;
 }
 
-// Every position where Bird looks for a post in a timeline response. A part
-// with content in another position is returned whole, so it is not missed.
+// The feed items in one entry content or module item. A part with content in
+// another position is returned whole, so it is not missed.
+function partItems(part: any): any[] {
+  const items = [part, part?.item, part?.content].map(slot => slot?.itemContent).filter(Boolean);
+  const structural = isEmptyValue(part) || part.cursorType || Array.isArray(part.items);
+  return items.length || structural ? items : [part];
+}
+
+function entryItems(entry: any): any[] {
+  return [entry?.content, ...(entry?.content?.items ?? [])].flatMap(partItems);
+}
+
+// Every position where Bird looks for a post in a timeline response.
 function feedItems(instructions: any): any[] {
   if (!Array.isArray(instructions)) return [];
-  return instructions.flatMap(instruction => (instruction.entries ?? []).flatMap((entry: any) =>
-    [entry.content, ...(entry.content?.items ?? [])].flatMap(part => {
-      const items = [part, part?.item, part?.content].map(slot => slot?.itemContent).filter(Boolean);
-      const structural = isEmptyValue(part) || part.cursorType || Array.isArray(part.items);
-      return items.length || structural ? items : [part];
-    })));
+  return instructions.flatMap(instruction => (instruction.entries ?? []).flatMap(entryItems));
+}
+
+// Items that Bird never reads: a replaced or pinned entry, items added to a
+// module, and a post result anywhere else in any instruction.
+function unreadItems(instructions: any[]): any[] {
+  const unread = instructions.flatMap(instruction => [
+    ...entryItems(instruction.entry),
+    ...(instruction.moduleItems ?? []).flatMap(partItems),
+  ]);
+  const seen = new Set([...feedItems(instructions), ...unread]);
+  const visit = (node: any): void => {
+    if (typeof node !== "object" || node === null || seen.has(node)) return;
+    if ("tweet_results" in node) unread.push(node);
+    else Object.values(node).forEach(visit);
+  };
+  visit(instructions);
+  return unread;
 }
 
 function observePage(response: Response, key: string) {
@@ -894,14 +929,20 @@ export async function fetchContinuousPage(
   const mapped = new Set(page.tweets.map(t => t.id));
   const reasons: string[] = [];
   let unavailable = 0;
+  const isOther = (item: any) => !("tweet_results" in item) && OTHER_ITEM_TYPES.has(item.__typename);
   for (const item of feedItems(instructions)) {
-    if (!("tweet_results" in item) && OTHER_ITEM_TYPES.has(item.__typename)) continue;
+    if (isOther(item)) continue;
     const result = item.tweet_results?.result;
     if (isUnavailable(item)) {
       unavailable++;
     } else if (!mapped.has(result?.rest_id)) {
       reasons.push(unparsedReason(result));
     }
+  }
+  for (const item of unreadItems(instructions)) {
+    if (isOther(item)) continue;
+    if (isUnavailable(item)) unavailable++;
+    else reasons.push("unread_position");
   }
   // Storage validates again. Find a rejected item here, so that one bad item
   // cannot stop the interactions of all others from being written.
@@ -1205,6 +1246,7 @@ export async function main() {
       const earlier = byId.get(tweet.id);
       byId.set(tweet.id, earlier ? {
         ...mergePresent(earlier, tweet),
+        author: mergePresent(earlier.author, tweet.author),
         text: tweet.text.length < earlier.text.length ? earlier.text : tweet.text,
       } : tweet);
     }
