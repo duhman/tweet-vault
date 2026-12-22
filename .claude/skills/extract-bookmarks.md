@@ -1,10 +1,17 @@
 ---
-description: Extract Twitter/X bookmarks using Playwright browser automation
+description: Preview the Twitter/X bookmarks visible in a browser with Playwright. Read-only; it does not save or import posts.
 ---
 
-# Extract Twitter Bookmarks
+# Preview Twitter Bookmarks
 
-Use Playwright MCP to extract bookmarks from Twitter/X.
+Use Playwright MCP to look at the bookmarks on X. The script below only shows
+what is on the page. It saves nothing, and its output must not be fed into
+`bun run import`. Saving is done by the normal sync:
+
+```bash
+cd ~/projects/tweet-vault
+bun run sync
+```
 
 ## Workflow
 
@@ -12,25 +19,118 @@ Use Playwright MCP to extract bookmarks from Twitter/X.
 
 2. **Wait for login**: If not authenticated, pause and let user log in manually
 
-3. **Scroll and capture**: scroll slowly through the bookmarks page and run the
-   script below on the visible posts. It collects the post id, author username,
-   date, text and link targets. It does not collect the display name, profile
-   image, media or engagement metrics. Emoji drawn as images may be missing from the text.
+3. **Preview**: scroll to the posts you want to see and run the script below on
+   the visible posts.
 
-4. **Check the vault and export**: look up each id with the Tweet Vault MCP tool
-   `get_tweet`. Drop posts that are already stored, unless you mean to overwrite
-   their author, text and date with what the page shows. Put the ids that were
-   not found in `NEW_IDS`, run the script again and save the logged array to
-   `~/Downloads/tweet-vault-export.json`. Show the user every report line (posts
-   left out, link targets and media not captured) before importing.
+4. **Show the user** the `posts` and `leftOut` lists, including each post's
+   `notes`. Stop there.
 
-5. **Import to database**: Run the import command:
-   ```bash
-   cd ~/projects/tweet-vault
-   bun run import ~/Downloads/tweet-vault-export.json
-   ```
+## Preview Script (for Playwright)
 
-## Tweet Data Structure
+```javascript
+const posts = [];
+const leftOut = [];
+const parseUrl = (value) => {
+  try {
+    return value ? new URL(value, "https://x.com") : null;
+  } catch {
+    return null;
+  }
+};
+const onX = (url) => /^(www\.)?(x|twitter)\.com$/.test(url.hostname);
+const external = (url) =>
+  /^https?:$/.test(url?.protocol) && !onX(url) && url.hostname !== "t.co";
+
+document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
+  // A box inside the article with its own time or text is a quoted post.
+  const quotes = [...article.querySelectorAll('div[role="link"]')].filter((box) =>
+    box.querySelector('time, [data-testid="tweetText"]'),
+  );
+  const own = (selector) =>
+    [...article.querySelectorAll(selector)].filter(
+      (el) => !quotes.some((quote) => quote.contains(el)),
+    );
+
+  // The post's own permalink is the status link around its one time element.
+  const times = own("time");
+  const anchor = times.length === 1 && times[0].closest('a[href*="/status/"]');
+  const permalink =
+    anchor && article.contains(anchor) && parseUrl(anchor.getAttribute("href"));
+  const [, username, postId] =
+    (permalink?.protocol === "https:" &&
+      onX(permalink) &&
+      permalink.pathname.match(/^\/(\w{1,15})\/status\/(\d+)\/?$/)) ||
+    [];
+  const date = times[0]?.getAttribute("datetime");
+  const texts = own('[data-testid="tweetText"]');
+  const text = texts.length === 1 ? texts[0].innerText : "";
+  const cutOff = own('[data-testid="tweet-text-show-more-link"]').length;
+
+  if (!postId || username === "i" || !Date.parse(date) || !text?.trim() || cutOff) {
+    const snippet = article.innerText.replace(/\s+/g, " ").slice(0, 100);
+    leftOut.push(permalink ? `${permalink.href} ${snippet}` : snippet);
+    return;
+  }
+
+  const notes = [];
+  const targets = new Map();
+  const anchors =
+    '[data-testid="tweetText"] a, [data-testid="card.wrapper"] a, a[data-testid="card.wrapper"]';
+  for (const a of own(anchors)) {
+    const href = parseUrl(a.getAttribute("href"));
+    if (!href) {
+      notes.push("a link has no readable address");
+      continue;
+    }
+    if (onX(href)) continue; // mentions, hashtags, other posts
+    let target = href;
+    if (href.hostname === "t.co") {
+      // Only a whole URL shown on the page counts as the target.
+      const shown = (a.getAttribute("title") || a.textContent).trim();
+      target = /^https?:\/\/[^\s…]+$/.test(shown) ? parseUrl(shown) : null;
+    }
+    const found = external(target) ? target.href : null;
+    targets.set(href.href, found ?? targets.get(href.href) ?? null);
+  }
+  for (const [address, target] of targets) {
+    if (!target) notes.push(`link target not read: ${address}`);
+  }
+  for (const card of own('[data-testid="card.wrapper"]')) {
+    const addresses = [card, ...card.querySelectorAll("a")].map((a) =>
+      parseUrl(a.getAttribute("href")),
+    );
+    if (!addresses.some((url) => url && !onX(url))) {
+      notes.push("a card has no link that could be read");
+    }
+  }
+  for (const box of own('div[role="link"]')) {
+    // Not a quoted post and not part of a link card.
+    if (!box.closest('[data-testid="card.wrapper"]') && !box.querySelector('[data-testid="card.wrapper"]')) {
+      notes.push("a card could not be classified");
+    }
+  }
+  if (own('[data-testid="tweetPhoto"], video').length) {
+    notes.push("has media, not shown here");
+  }
+
+  const links = [...targets.values()].filter(Boolean);
+  posts.push({ postId, username, date, shownText: text, links, notes });
+});
+console.log(JSON.stringify({ posts, leftOut }, null, 2));
+```
+
+The preview leaves out quoted posts, the display name, profile image, media and
+engagement metrics. Emoji drawn as images may be missing from `shownText`.
+
+## Importing a prepared file
+
+`bun run import` is for a JSON file that someone has prepared and checked
+separately. Do not feed it the preview above.
+
+```bash
+cd ~/projects/tweet-vault
+bun run import path/to/checked-file.json
+```
 
 ```json
 {
@@ -63,82 +163,10 @@ Use Playwright MCP to extract bookmarks from Twitter/X.
 without them. Links go under `raw.legacy.entities.urls`, and `t.co` links
 without an `expanded_url` are skipped. Importing a tweet already in the vault
 overwrites its stored author username and text, and every other field the
-export has a value for (`raw` is replaced as a whole). Export only tweets that
+file has a value for (`raw` is replaced as a whole). Import only tweets that
 are missing or captured in full.
-
-## Extraction Script (for Playwright)
-
-When extracting tweets from the page, use JavaScript like:
-
-```javascript
-// Ids you looked up and did not find in the vault. Only these get `raw`,
-// because `raw` replaces the stored raw data of an existing row.
-const NEW_IDS = new Set([]);
-const tweets = [];
-const report = [];
-// Skip anything inside a quoted post's card.
-const own = (root, selector) =>
-  [...root.querySelectorAll(selector)].filter((el) => !el.closest('div[role="link"]'));
-
-document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
-  // The post's own permalink is the status link around its one time element.
-  const times = own(article, "time");
-  const anchor = times.length === 1 && times[0].closest('a[href*="/status/"]');
-  const permalink = anchor && new URL(anchor.getAttribute("href"), "https://x.com");
-  const [, username, id] =
-    permalink?.pathname?.match(/^\/(\w{1,15})\/status\/(\d+)\/?$/) ?? [];
-  const texts = own(article, '[data-testid="tweetText"]');
-  let text = texts.length === 1 ? texts[0].innerText : "";
-  const cutOff = own(article, '[data-testid="tweet-text-show-more-link"]').length;
-  const date = times[0]?.dateTime;
-
-  if (!id || username === "i" || !text || cutOff || !date) {
-    report.push(`left out: ${permalink?.href ?? article.innerText.replace(/\s+/g, " ").slice(0, 80)}`);
-    return;
-  }
-
-  const links = [];
-  const anchors = '[data-testid="tweetText"] a, [data-testid="card.wrapper"] a';
-  for (const a of own(article, anchors)) {
-    const href = new URL(a.getAttribute("href"), "https://x.com");
-    // Mentions, hashtags and links to other posts.
-    if (/(^|\.)(x|twitter)\.com$/.test(href.hostname)) continue;
-    // Store t.co in the text, not the shortened display URL the page shows.
-    if (href.hostname === "t.co" && a.innerText && a.closest('[data-testid="tweetText"]')) {
-      text = text.replace(a.innerText, href.href);
-    }
-    if (links.some((link) => link.url === href.href)) continue;
-    // For t.co, accept the target only when the page holds a whole URL.
-    const shown = (a.getAttribute("title") || a.textContent).trim();
-    let target = href.href;
-    if (href.hostname === "t.co") {
-      target = /^https?:\/\/[^\s…]+$/.test(shown) ? shown : null;
-    }
-    if (target) links.push({ url: href.href, expanded_url: target });
-    else report.push(`${id}: link target not read (${href.href})`);
-  }
-
-  if (own(article, '[data-testid="tweetPhoto"], video').length) {
-    report.push(`${id}: media not collected`);
-  }
-
-  const tweet = { id, author: { username }, text, created_at: date };
-  if (links.length && NEW_IDS.has(id)) {
-    tweet.raw = { legacy: { entities: { urls: links } } };
-  } else {
-    links.forEach((link) =>
-      report.push(`${id}: link not in record: ${link.expanded_url}`),
-    );
-  }
-  tweets.push(tweet);
-});
-console.log(JSON.stringify(tweets, null, 2));
-console.warn(report.join("\n"));
-```
 
 ## Notes
 
 - Twitter requires authentication - can't bypass login
 - Scroll slowly to allow tweets to load
-- GraphQL intercept method captures more complete data
-- For large bookmark collections, consider the browser extension method
