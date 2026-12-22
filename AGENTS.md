@@ -108,6 +108,7 @@ Cron schedules contain project-specific function URLs and invocation headers. Ap
 
 ### Supabase Edge Function (Dashboard → Edge Functions → Secrets)
 
+- `TWITTER_AUTH_TOKEN`, `TWITTER_CT0` - X session cookies, required by `tweet-vault-sync`
 - `OPENROUTER_API_KEY` - OpenRouter key for `openai/text-embedding-3-small`
 - `OPENAI_API_KEY` - Optional direct OpenAI fallback
 - `EMBEDDING_PROVIDER` - Optional explicit provider; Gemini requires `gemini` plus its key
