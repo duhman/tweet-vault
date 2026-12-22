@@ -34,6 +34,8 @@ import {
 import { processAllEmbeddings } from "../src/process/embeddings.js";
 import { getEmbeddingProvider } from "../shared/embedding-provider.js";
 import {
+  isEmptyValue,
+  mergePresent,
   recordSync,
   upsertTweetInteractions,
   type InteractionType,
@@ -809,12 +811,16 @@ function feedInstructions(payload: any, kind: InteractionType): any {
     : payload?.data?.user?.result?.timeline?.timeline?.instructions;
 }
 
-// Every position where Bird looks for a post in a timeline response.
+// Every position where Bird looks for a post in a timeline response. A part
+// with content in another position is returned whole, so it is not missed.
 function feedItems(instructions: any): any[] {
   if (!Array.isArray(instructions)) return [];
   return instructions.flatMap(instruction => (instruction.entries ?? []).flatMap((entry: any) =>
-    [entry.content, ...(entry.content?.items ?? [])].flatMap(part =>
-      [part, part?.item, part?.content].map(slot => slot?.itemContent).filter(Boolean))));
+    [entry.content, ...(entry.content?.items ?? [])].flatMap(part => {
+      const items = [part, part?.item, part?.content].map(slot => slot?.itemContent).filter(Boolean);
+      const structural = isEmptyValue(part) || part.cursorType || Array.isArray(part.items);
+      return items.length || structural ? items : [part];
+    })));
 }
 
 function observePage(response: Response, key: string) {
@@ -830,7 +836,7 @@ function observePage(response: Response, key: string) {
       // results without a top-level ID, so unwrap in place before it maps them.
       // This keeps feed order, which the overlap check depends on.
       for (const item of feedItems(feedInstructions(page.payload, page.kind))) {
-        if (item.tweet_results?.result?.tweet) {
+        if (!isEmptyValue(item.tweet_results?.result?.tweet)) {
           item.tweet_results.result = unwrapTweetResult(item.tweet_results.result);
         }
       }
@@ -840,16 +846,32 @@ function observePage(response: Response, key: string) {
 }
 
 // Carries the readable rest of the page, so the caller can save it while it
-// holds the checkpoint. Reasons are fixed labels, never response content.
+// holds the checkpoint. There is no page when its cursor cannot be followed.
+// Reasons are fixed labels, never response content.
 export class UnparsedItems extends CoverageGap {
-  constructor(readonly page: TimelineFetchResult, readonly reasons: string[]) {
+  constructor(readonly reasons: string[], readonly page?: TimelineFetchResult) {
     super("Unparsed feed item");
   }
 }
 
 const UNAVAILABLE_TYPES = new Set(["TweetTombstone", "TweetUnavailable"]);
+// Feed items that are not posts.
+const OTHER_ITEM_TYPES = new Set([
+  "TimelineTimelineCursor", "TimelineMessagePrompt", "TimelineLabel", "TimelineUser", "TimelineTrend",
+]);
+
+// Only a result that is known to hold no post is unavailable. Everything
+// else that is populated must be mapped or reported as unparsed.
+function isUnavailable(item: any): boolean {
+  if (!("tweet_results" in item)) return item.__typename === "TimelineTombstone";
+  const { result, ...rest } = item.tweet_results ?? {};
+  if (!isEmptyValue(rest)) return false;
+  return isEmptyValue(result) ||
+    (UNAVAILABLE_TYPES.has(result.__typename) && !result.rest_id && !result.legacy);
+}
 
 function unparsedReason(result: any): string {
+  if (isEmptyValue(result)) return "unknown_format";
   if (!result.rest_id) return result.__typename === "Tweet" ? "missing_id" : "unknown_type";
   const user = result.core?.user_results?.result;
   if (!(user?.legacy?.screen_name ?? user?.core?.screen_name)) return "missing_author";
@@ -869,20 +891,15 @@ export async function fetchContinuousPage(
   if (!Array.isArray(instructions) || payload.errors?.length) {
     throw new CoverageGap("Missing or partial feed response");
   }
-  const bottom = extractCursorFromInstructions(instructions);
-  if (bottom !== page.nextCursor || (bottom && bottom === cursor)) {
-    throw new CoverageGap("Missing or repeated cursor");
-  }
   const mapped = new Set(page.tweets.map(t => t.id));
   const reasons: string[] = [];
   let unavailable = 0;
   for (const item of feedItems(instructions)) {
-    if (!item.tweet_results && item.__typename !== "TimelineTweet") continue;
+    if (!("tweet_results" in item) && OTHER_ITEM_TYPES.has(item.__typename)) continue;
     const result = item.tweet_results?.result;
-    // A tombstone or an empty result has no ID or content to ingest.
-    if (!result || (!result.rest_id && UNAVAILABLE_TYPES.has(result.__typename))) {
+    if (isUnavailable(item)) {
       unavailable++;
-    } else if (!mapped.has(result.rest_id)) {
+    } else if (!mapped.has(result?.rest_id)) {
       reasons.push(unparsedReason(result));
     }
   }
@@ -890,10 +907,17 @@ export async function fetchContinuousPage(
   // cannot stop the interactions of all others from being written.
   const tweets = page.tweets.filter(t => parseExportedTweet(toExportedTweet(t)));
   reasons.push(...Array(page.tweets.length - tweets.length).fill("invalid_fields"));
+  // Bird drops the cursor of a page on which it maps nothing. Report the items
+  // first, so that such a page is not mistaken for a cursor problem.
+  const bottom = extractCursorFromInstructions(instructions);
+  if (bottom !== page.nextCursor || (bottom && bottom === cursor)) {
+    if (reasons.length) throw new UnparsedItems(reasons);
+    throw new CoverageGap("Missing or repeated cursor");
+  }
   const end = instructions.some(instruction =>
     instruction.type === "TimelineTerminateTimeline" && instruction.direction === "Bottom");
   const result = { ...page, tweets, end, unavailable };
-  if (reasons.length) throw new UnparsedItems(result, reasons);
+  if (reasons.length) throw new UnparsedItems(reasons, result);
   return result;
 }
 
@@ -1088,6 +1112,7 @@ export async function main() {
           if (!(error instanceof UnparsedItems)) throw error;
           unparsed.push(...error.reasons);
           incomplete ??= { stage, error };
+          if (!error.page) throw error;
           page = error.page;
         }
         unavailable += page.unavailable ?? 0;
@@ -1175,7 +1200,13 @@ export async function main() {
 
     const byId = new Map<string, TweetData>();
     for (const tweet of allTweets) {
-      byId.set(tweet.id, tweet);
+      // A post in both feeds is one row. One copy can lack fields or carry
+      // only the start of a long text, so keep the fuller value.
+      const earlier = byId.get(tweet.id);
+      byId.set(tweet.id, earlier ? {
+        ...mergePresent(earlier, tweet),
+        text: tweet.text.length < earlier.text.length ? earlier.text : tweet.text,
+      } : tweet);
     }
 
     const transformed = [...byId.values()].map(toExportedTweet);
@@ -1195,7 +1226,7 @@ export async function main() {
     const bookmarkInteractions = (bookmarks?.tweets ?? []).map((tweet) => ({
       tweet_id: tweet.id,
       interaction_type: "bookmark" as const,
-      interaction_at: tweet.createdAt,
+      interaction_at: byId.get(tweet.id)?.createdAt,
       source: "bird/bookmarks",
       metadata: { cursor: bookmarks?.nextCursor ?? null },
     }));
@@ -1203,7 +1234,7 @@ export async function main() {
     const likeInteractions = (likes?.tweets ?? []).map((tweet) => ({
       tweet_id: tweet.id,
       interaction_type: "like" as const,
-      interaction_at: tweet.createdAt,
+      interaction_at: byId.get(tweet.id)?.createdAt,
       source: "bird/likes",
       metadata: { cursor: likes?.nextCursor ?? null },
     }));

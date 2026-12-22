@@ -1,6 +1,7 @@
 // Preloaded in a separate Bun process only. No live credentials or requests.
 import { TwitterClient } from "@steipete/bird";
 import { accountKey } from "../../src/process/continuity.js";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import wrappedLike from "../fixtures/visibility-wrapped-like.json" with { type: "json" };
 
 const mode = process.env.TEST_CONTINUITY;
@@ -14,7 +15,15 @@ const previous = {
   bookmark: sequence(20, 2000),
   like: sequence(20, 3000),
 };
-const table: Record<string, any[]> = { tweets: [], tweet_interactions: [] };
+// Rows carry over between two runs in one directory, for the retry tests.
+const table: Record<string, any[]> = existsSync("tables.json")
+  ? JSON.parse(readFileSync("tables.json", "utf8"))
+  : { tweets: [], tweet_interactions: [] };
+if (mode.startsWith("rich") || mode === "wrapped")
+  process.on("exit", () =>
+    writeFileSync("tables.json", JSON.stringify(table)),
+  );
+const tableKey = (row: any) => row.tweet_id + ":" + row.interaction_type;
 TwitterClient.prototype.getCurrentUser = async () => ({
   success: true,
   user: { id: "42", name: "test", username: "test" },
@@ -27,7 +36,7 @@ globalThis.fetch = (async (input, init) => {
     const cursor = Number(
       JSON.parse(url.searchParams.get("variables")!).cursor ?? 0,
     );
-    if (mode === "page" && likes && cursor)
+    if ((mode === "page" || mode === "rich-partial") && likes && cursor)
       return new Response("sensitive", { status: 403 });
     const data = likes
       ? [...sequence(120), ...previous.like]
@@ -65,6 +74,46 @@ globalThis.fetch = (async (input, init) => {
         __typename: "TweetTombstone",
         tombstone: { text: { text: "sensitive" } },
       };
+    if (mode.startsWith("rich")) {
+      // Post 5 is in both feeds. Only the bookmark has a date and a metric.
+      const post = entries.find(
+        (e) => e.content.itemContent.tweet_results.result.rest_id === "5",
+      )?.content.itemContent.tweet_results;
+      if (post && likes)
+        post.result = {
+          __typename: "TweetWithVisibilityResults",
+          tweet: post.result,
+        };
+      else if (post)
+        Object.assign(post.result.legacy, {
+          full_text: "longer test",
+          created_at: "Thu Jan 01 00:00:00 +0000 2026",
+          favorite_count: 9,
+        });
+    }
+    // The post sits in tweet_results itself, without a nested result.
+    const envelopeAt = { first: 0, middle: 60, final: 120 }[
+      mode.split("-")[1]
+    ];
+    if (
+      mode.startsWith("envelope") &&
+      likes !== mode.endsWith("bookmark") &&
+      cursor === envelopeAt
+    )
+      entries.unshift({
+        content: {
+          itemContent: {
+            __typename: "TimelineTweet",
+            tweet_results: {
+              rest_id: "42000",
+              legacy: { full_text: "sensitive" },
+            },
+          },
+        },
+      });
+    if (mode === "unmapped-page" && likes && cursor === 60)
+      for (const entry of entries)
+        entry.content.itemContent.tweet_results.result.legacy = {};
     entries.push({
       content: { cursorType: "Bottom", value: String(cursor + 20) },
     });
@@ -119,7 +168,17 @@ globalThis.fetch = (async (input, init) => {
       );
     } else {
       if (mode === "lost" && name === "tweet_interactions") body.pop();
-      table[name].push(...body);
+      // As PostgREST does: write the columns of the statement, null where a
+      // row lacks one, and leave other columns of a stored row alone.
+      const columns = [...new Set<string>(body.flatMap(Object.keys))];
+      for (const row of body) {
+        const values = Object.fromEntries(
+          columns.map((c) => [c, row[c] ?? null]),
+        );
+        const stored = table[name].find((r) => tableKey(r) === tableKey(row));
+        if (stored) Object.assign(stored, values);
+        else table[name].push(values);
+      }
       if (name === "tweet_interactions")
         console.log(
           "SAVED",

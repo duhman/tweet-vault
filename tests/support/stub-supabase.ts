@@ -72,10 +72,16 @@ export function stubClient(
           upserts.push({ table, options });
           const error = upsertErrors[table]?.shift() ?? null;
           if (error) return { error };
+          // As PostgREST does: a column that only some rows of the statement
+          // have is null for the others. A column no row has is not written.
+          const columns = [...new Set(payload.flatMap((row) => Object.keys(row)))];
           for (const row of payload) {
             const key = rowKey[table](row);
             if (options.ignoreDuplicates && tables[table].has(key)) continue;
-            tables[table].set(key, row);
+            tables[table].set(key, {
+              ...tables[table].get(key),
+              ...Object.fromEntries(columns.map((c) => [c, row[c] ?? null])),
+            });
           }
           return { error: null };
         },
