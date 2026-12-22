@@ -1,54 +1,23 @@
 # Twitter Bookmark Extraction Guide
 
-Two methods to extract your Twitter/X bookmarks for import into Tweet Vault.
+The normal way to save bookmarks and likes to Tweet Vault is the sync:
+
+```bash
+cd ~/projects/tweet-vault
+bun run sync
+```
+
+See "Import From Twitter" in the [README](../README.md) for its options. This
+guide also covers a read-only preview (Method 1) and two ways to export
+bookmarks to a file for import (Methods 2 and 3).
 
 ---
 
-## Method 1: Playwright MCP (Recommended)
+## Method 1: Playwright preview (read-only)
 
-Uses Claude's browser automation to extract bookmarks directly.
-
-### Prerequisites
-
-1. Playwright MCP installed:
-
-   ```bash
-   claude mcp add playwright -- npx @playwright/mcp@latest
-   ```
-
-2. Logged into Twitter/X in your browser
-
-### Extraction Steps
-
-Ask Claude:
-
-> "Use Playwright to navigate to x.com/i/bookmarks, then help me extract all my bookmarks by scrolling through the page and capturing the tweet data."
-
-Claude will:
-
-1. Open a browser and navigate to your bookmarks
-2. You'll need to log in if not already authenticated
-3. Claude will scroll through and capture tweet data
-4. Export to JSON format
-
-### Manual Playwright Workflow
-
-If you prefer more control:
-
-1. **Start browser session**:
-
-   > "Open a Playwright browser and go to https://x.com/i/bookmarks"
-
-2. **Authenticate** (if needed):
-
-   > "I need to log in - please wait while I enter my credentials"
-
-3. **Capture bookmarks**:
-
-   > "Scroll through the bookmarks page slowly, and for each tweet visible, extract: the tweet ID (from the URL), author username, tweet text, and any links"
-
-4. **Export data**:
-   > "Save all captured tweets to a JSON file at ~/Downloads/bookmarks.json"
+To look at the bookmarks shown in a browser, use the
+[preview in .claude/skills/extract-bookmarks.md](../.claude/skills/extract-bookmarks.md).
+It saves nothing, and its output must not be fed into `bun run import`.
 
 ---
 
@@ -171,6 +140,10 @@ cd ~/projects/tweet-vault
 bun run import path/to/bookmarks.json
 ```
 
+Importing a tweet already in the vault overwrites its stored author username and
+text, and every other field the file has a value for (`raw` is replaced as a
+whole). Import only tweets that are missing or captured in full.
+
 The import script handles multiple formats:
 
 - Twitter Web Exporter JSON
@@ -180,7 +153,7 @@ The import script handles multiple formats:
 ### What Happens During Import
 
 1. **Parse**: Validates and normalizes tweet data
-2. **Deduplicate**: Skips tweets already in database
+2. **Upsert**: Adds new tweets. For a tweet already stored, the columns the file has a value for are overwritten (raw data as a whole). Existing links and bookmark interactions are kept
 3. **Extract Links**: Finds URLs in tweet content
 4. **Fetch Metadata**: Gets title/description for each link
 5. **Generate Embeddings**: Creates 1536d vectors via OpenAI
