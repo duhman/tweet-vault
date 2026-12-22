@@ -202,13 +202,27 @@ async function fetchBookmarks(
   });
 }
 
-// The value when it is an absolute http or https URL. Anything else counts as
-// absent.
+// Scheme, site name or IPv6 address, optional port, and the rest.
+const HTTP_URL =
+  /^https?:\/\/(\[[\da-f:.]+\]|[^\s/?#@:[\]]+)(?::\d+)?(?:[/?#]\S*)?$/i;
+
+// The value when it is an absolute http or https URL with a site name. Anything
+// else counts as absent. The URL parser repairs many malformed addresses, for
+// example "https:///a" to the site "a", so the text itself must be right too.
 function httpUrl(value: unknown): string | undefined {
   const url = firstText(value);
-  return url && /^https?:\/\/\S+$/i.test(url) && URL.canParse(url)
-    ? url
-    : undefined;
+  const site = url?.match(HTTP_URL)?.[1];
+  if (!url || !site || /[\\\p{Cc}]/u.test(url) || !URL.canParse(url)) {
+    return undefined;
+  }
+  if (site.startsWith("[")) return url;
+  const { hostname } = new URL(url);
+  // An ASCII name must come out unchanged. A name in another script is
+  // translated, but not to a number.
+  const kept = /^[!-~]+$/.test(site)
+    ? hostname === site.toLowerCase()
+    : !/^[\d.]+$/.test(hostname);
+  return kept && !/^\.|\.\./.test(hostname) ? url : undefined;
 }
 
 // The links of all copies of a post. A link without a usable url is reported.

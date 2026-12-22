@@ -613,7 +613,45 @@ test("reports links without a usable url and saves the rest", async () => {
 const badUrls = [
   "not a url", "/path", "//example.com/a", "https:", "https://", "https:example.com", "https://a b.com",
   "http//example.com", "ftp://example.com/a", "javascript:alert(1)", "mailto:a@example.com", "", " ", 5, null,
+  // Addresses that the URL parser repairs. No site name, or extra or missing slashes.
+  "https:///redirect", "https:////redirect", "https:///", "http:/example.com", "https:/redirect",
+  // Backslashes, which the parser reads as slashes.
+  "https:\\\\\\redirect", "https://\\redirect", "https:\\\\example.com", "https:/\\example.com",
+  "https://example.com\\@other.com", "https://example.com/a\\b",
+  // Tabs, newlines and control characters, which the parser removes or escapes.
+  "https://\t/redirect", "https:/\n/example.com", "ht\ntps://example.com", "https://exam\rple.com",
+  "https://example.com/a\nb", "\u0001https://example.com", "https://example.com\u0001", "https://example.com/\u0000",
+  // User info, a port without a site name, and an empty or invalid port.
+  "https://@redirect", "https://:@redirect", "https://user@", "https://user:pass@example.com", "https://@/redirect",
+  "https://:443", "https://:443/redirect", "https://example.com:", "https://example.com:x", "https://example.com:99999",
+  // Only a query, a fragment or dots, and empty parts of a name.
+  "https://?redirect", "https://#redirect", "https://.", "https://../redirect", "https://.example.com",
+  "https://example..com", "https://\u3002/redirect",
+  // Numbers and escapes that the parser rewrites to another site name.
+  "https://123/redirect", "https://0x7f.1", "https://127.1", "https://\uff11\uff12\uff13", "https://%65xample.com",
+  "https://[::1", "https://[redirect]",
 ];
+const goodUrls = [
+  "https://example.com", "http://example.com/", "HTTPS://Example.COM/Path", "HtTp://example.com",
+  "https://example.com:8443/a/b?c=d&e=http://other.com/@x#f:g", "https://example.com?a=b", "https://example.com#a",
+  "https://sub.example.co.uk/a//b/../c", "https://example.com./a", "https://my_site.example.com/~a",
+  "https://example.com/caf\u00e9?q=%20%5C", "https://b\u00fccher.example/a", "https://\u4f8b\u3048.jp:8080/a",
+  "https://xn--bcher-kva.example", "http://localhost:3000/a", "http://192.168.0.1:80/a", "http://[2001:db8::1]:8080/a",
+];
+
+test("accepts normal http and https addresses", async () => {
+  for (const address of goodUrls) {
+    for (const link of [{ url: "https://t.co/a", expanded_url: address }, { url: address }]) {
+      const db = memoryDb();
+      const data = feed(post("1", { entities: { urls: [link] } }));
+      const { status, state } = await sync(db, data);
+      assert.equal(status, 200, address + " " + state.error_message);
+      assert.deepEqual(db.tables.links.map((l) => l.expanded_url ?? l.url), [address]);
+      assert.ok(db.tables.links[0].domain, address);
+      assert.equal((await sync(db, data)).state.links_processed, 0);
+    }
+  }
+});
 
 test("two links that share a bad target stay two links", async () => {
   for (const expanded_url of badUrls) {
