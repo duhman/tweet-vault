@@ -180,7 +180,7 @@ The import script handles multiple formats:
 ### What Happens During Import
 
 1. **Parse**: Validates and normalizes tweet data
-2. **Deduplicate**: Skips tweets already in database
+2. **Upsert**: Adds new tweets. For a tweet already stored, the columns the file has a value for are overwritten (raw data as a whole). Existing links and bookmark interactions are kept
 3. **Extract Links**: Finds URLs in tweet content
 4. **Fetch Metadata**: Gets title/description for each link
 5. **Generate Embeddings**: Creates 1536d vectors via OpenAI
