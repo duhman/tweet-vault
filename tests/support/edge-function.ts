@@ -107,8 +107,10 @@ export function memoryDb(tables: Record<string, Row[]> = {}) {
       update: (values: Row) =>
         writer(() => {
           const error = db.fail(table, "update", values);
-          if (!error) for (const row of found()) Object.assign(row, values);
-          return { data: null, error };
+          if (error) return { data: null, error };
+          const rows = found();
+          for (const row of rows) Object.assign(row, values);
+          return { data: rows, error: null };
         }),
       then: (resolve: any, reject: any) =>
         Promise.resolve().then(execute).then(resolve, reject),
@@ -128,7 +130,8 @@ const globals = {
     env: { get: (key: string) => env[key] },
     serve: (handler: Handler) => void (served = handler),
   },
-  stubCreateClient: () => client,
+  stubCreateClient: (create: (...args: unknown[]) => unknown, ...args: unknown[]) =>
+    client ?? create(...args),
 };
 
 async function load(name: string): Promise<Handler> {
@@ -138,7 +141,13 @@ async function load(name: string): Promise<Handler> {
   served = undefined;
   try {
     const source = readFileSync(join(root, "supabase/functions", name, "index.ts"), "utf8")
-      .replace(/import \{ createClient \} from "https:[^"]+";/, "const createClient = (...args) => globalThis.stubCreateClient(...args);")
+      // The dev dependency holds the same client version as the function.
+      .replace(
+        /import \{ createClient \} from "https:\/\/esm\.sh\/@supabase\/supabase-js@([\d.]+)";/,
+        (_, version) =>
+          `import { createClient as pinned } from "${import.meta.resolve("supabase-js-" + version)}";\n` +
+          "const createClient = (...args) => globalThis.stubCreateClient(pinned, ...args);",
+      )
       .replaceAll('"../../../shared/', `"${pathToFileURL(root).href}shared/`);
     assert.doesNotMatch(source, /from "https:/);
     const file = join(dir, "index.ts");
@@ -157,7 +166,8 @@ async function load(name: string): Promise<Handler> {
 export async function runFunction(
   name: string,
   options: {
-    db: ReturnType<typeof memoryDb>;
+    // Without a db, the pinned Supabase client sends its requests to `fetch`.
+    db?: ReturnType<typeof memoryDb>;
     env: Record<string, string>;
     fetch: (url: URL, init?: RequestInit) => Response | Promise<Response>;
     body?: unknown;
@@ -165,13 +175,16 @@ export async function runFunction(
 ): Promise<{ status: number; reply: any; state: any }> {
   Object.assign(globalThis, globals);
   env = options.env;
-  client = options.db.client;
-  const original = { fetch: globalThis.fetch, log: console.log, error: console.error };
+  client = options.db?.client;
+  const original = { fetch: globalThis.fetch, setTimeout, log: console.log, error: console.error };
   const logs: string[] = [];
   const log = (...args: unknown[]) =>
     void logs.push(args.map((a) => (a instanceof Error ? String(a.stack) : String(a))).join(" "));
   console.log = log;
   console.error = log;
+  // The pauses between retries need no real time.
+  globalThis.setTimeout = ((run: () => void, ms = 0) =>
+    original.setTimeout(run, ms <= 4000 ? 0 : ms)) as typeof setTimeout;
   globalThis.fetch = (async (input: any, init?: RequestInit) =>
     options.fetch(new URL(String(input)), init)) as typeof fetch;
   try {
@@ -184,12 +197,13 @@ export async function runFunction(
       }),
     );
     const text = await response.text();
-    const states = options.db.tables.sync_state;
+    const states = options.db?.tables.sync_state ?? [];
     assert.doesNotMatch(logs.join("\n") + text + JSON.stringify(states), /SECRET/);
     return { status: response.status, reply: JSON.parse(text), state: states.at(-1) };
   } finally {
     for (const key of Object.keys(globals)) delete (globalThis as any)[key];
     globalThis.fetch = original.fetch;
+    globalThis.setTimeout = original.setTimeout;
     console.log = original.log;
     console.error = original.error;
   }

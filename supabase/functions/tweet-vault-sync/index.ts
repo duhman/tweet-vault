@@ -20,15 +20,25 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import {
+  queryRows,
+  recordRun,
+  saveTweetEmbedding,
+} from "../../../shared/edge.js";
+import {
   createTweetEmbeddingText,
+  embeddingErrorLabel,
+  extractDomain,
   getEmbeddingProviderConfig,
   getEmbeddingProviderMetadata,
   requestEmbedding,
+  shouldSkipLinkDomain,
 } from "../../../shared/processing.js";
 import {
   feedItems,
   isOtherItem,
   isUnavailable,
+  postText,
+  postUrls,
   strayItems,
   unwrapPost,
   updateItems,
@@ -49,6 +59,7 @@ interface ParsedTweet {
   created_at?: string;
   metrics: Record<string, number>;
   raw_data: unknown;
+  links: Array<{ url: string; expanded_url?: string; display_url?: string }>;
 }
 
 interface SyncResult {
@@ -175,9 +186,10 @@ async function fetchBookmarks(
 function parseTweet(tweet: any): ParsedTweet | null {
   try {
     const user = tweet.core?.user_results?.result;
-    const legacy = tweet.legacy;
+    const legacy = tweet.legacy ?? {};
+    const content = postText(tweet);
     const username = user?.legacy?.screen_name || user?.core?.screen_name;
-    if (!/^\d{1,24}$/.test(tweet.rest_id) || !username || !legacy?.full_text) {
+    if (!/^\d{1,24}$/.test(tweet.rest_id) || !username || !content) {
       return null;
     }
 
@@ -189,7 +201,7 @@ function parseTweet(tweet: any): ParsedTweet | null {
         user.legacy?.profile_image_url_https ||
         user.avatar?.image_url ||
         undefined,
-      content: legacy.full_text,
+      content,
       created_at: legacy.created_at
         ? new Date(legacy.created_at).toISOString()
         : undefined,
@@ -199,6 +211,7 @@ function parseTweet(tweet: any): ParsedTweet | null {
         replies: legacy.reply_count ?? 0,
       },
       raw_data: tweet,
+      links: postUrls(tweet),
     };
   } catch {
     return null;
@@ -246,13 +259,6 @@ function readBookmarks(data: any, result: SyncResult): ParsedTweet[] {
   return [...tweets.values()];
 }
 
-// Database messages can contain row values. Keep only the error code.
-function dbError(step: string, error: { code?: string }): string {
-  return /^[A-Za-z0-9]{5,8}$/.test(error.code ?? "")
-    ? `${step}_${error.code}`
-    : step;
-}
-
 // "post_unparsed x2, tweet_insert_23505"
 function summarizeErrors(errors: string[]): string | null {
   const counts = new Map<string, number>();
@@ -263,42 +269,16 @@ function summarizeErrors(errors: string[]): string | null {
   );
 }
 
-// Extract URLs from tweet
-function extractUrls(
-  tweet: any,
-): Array<{ url: string; expanded_url?: string; display_url?: string }> {
-  return tweet.legacy?.entities?.urls ?? [];
-}
-
-// Extract domain from URL
-function extractDomain(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    return parsed.hostname.replace(/^www\./, "");
-  } catch {
-    return null;
-  }
-}
-
-// Domains to skip
-const SKIP_DOMAINS = new Set([
-  "t.co",
-  "pic.twitter.com",
-  "twitter.com",
-  "x.com",
-  "pbs.twimg.com",
-]);
-
-// IDs that already have a row. A failed lookup only costs extra writes, since
-// every write below leaves a stored row as it is.
-async function storedIds(
+// The stored rows of the posts. A failed lookup is not reported: it only costs
+// extra writes, since every write below leaves a stored row as it is.
+async function storedRows(
   tweetIds: string[],
-  query: (ids: string[]) => PromiseLike<{ data: any; error: any }>,
-): Promise<Set<string>> {
-  const stored = new Set<string>();
+  query: (ids: string[]) => PromiseLike<unknown>,
+): Promise<any[]> {
+  const stored: any[] = [];
   for (let i = 0; i < tweetIds.length; i += LOOKUP_CHUNK_SIZE) {
-    const { data } = await query(tweetIds.slice(i, i + LOOKUP_CHUNK_SIZE));
-    for (const row of data ?? []) stored.add(row.tweet_id);
+    const chunk = tweetIds.slice(i, i + LOOKUP_CHUNK_SIZE);
+    stored.push(...((await queryRows("lookup", query(chunk), [])) ?? []));
   }
   return stored;
 }
@@ -309,70 +289,73 @@ async function saveBookmarks(
   result: SyncResult,
 ): Promise<void> {
   const ids = tweets.map((tweet) => tweet.tweet_id);
-  const storedTweets = await storedIds(ids, (chunk) =>
-    supabase.from("tweets").select("tweet_id").in("tweet_id", chunk),
+  const storedTweets = new Set(
+    (
+      await storedRows(ids, (chunk) =>
+        supabase.from("tweets").select("tweet_id").in("tweet_id", chunk),
+      )
+    ).map((row) => row.tweet_id),
   );
-  const storedBookmarks = await storedIds(ids, (chunk) =>
-    supabase
-      .from("tweet_interactions")
-      .select("tweet_id")
-      .eq("interaction_type", "bookmark")
-      .in("tweet_id", chunk),
+  const storedBookmarks = new Set(
+    (
+      await storedRows(ids, (chunk) =>
+        supabase
+          .from("tweet_interactions")
+          .select("tweet_id")
+          .eq("interaction_type", "bookmark")
+          .in("tweet_id", chunk),
+      )
+    ).map((row) => row.tweet_id),
+  );
+  // As in the local sync, a link is stored when a row of the post has its url
+  // or its target.
+  const linkKeys = (link: any): string[] => [
+    `${link.tweet_id} ${link.url}`,
+    `${link.tweet_id} ${link.expanded_url ?? link.url}`,
+  ];
+  const storedLinks = new Set(
+    (
+      await storedRows(ids, (chunk) =>
+        supabase
+          .from("links")
+          .select("tweet_id, url, expanded_url")
+          .in("tweet_id", chunk),
+      )
+    ).flatMap(linkKeys),
   );
 
-  // Inserts the row unless one exists. Rows are written one by one, so that a
+  // Inserts the row unless one exists, and returns the number of rows added,
+  // or null when the write failed. Rows are written one by one, so that a
   // rejected row does not take the others with it.
   const insertMissing = async (
     step: string,
     table: string,
     onConflict: string,
     row: Record<string, unknown>,
-  ): Promise<{ ok: boolean; added: number }> => {
-    const { data, error } = await supabase
+  ): Promise<number | null> => {
+    const query = supabase
       .from(table)
       .upsert(row, { onConflict, ignoreDuplicates: true })
       .select("tweet_id");
-    if (error) result.errors.push(dbError(step, error));
-    return { ok: !error, added: data?.length ?? 0 };
+    return (await queryRows(step, query, result.errors))?.length ?? null;
   };
 
-  for (const tweet of tweets) {
+  for (const { links, ...tweet } of tweets) {
     if (!storedTweets.has(tweet.tweet_id)) {
-      const { ok, added } = await insertMissing(
-        "tweet_insert",
-        "tweets",
-        "tweet_id",
-        { ...tweet, fetched_at: new Date().toISOString() },
-      );
+      const added = await insertMissing("tweet_insert", "tweets", "tweet_id", {
+        ...tweet,
+        fetched_at: new Date().toISOString(),
+      });
       // The other rows reference the post.
-      if (!ok) continue;
+      if (added === null) continue;
       result.tweets_added += added;
-      if (added) {
-        for (const url of extractUrls(tweet.raw_data)) {
-          const domain = extractDomain(url.expanded_url ?? url.url);
-          if (domain && SKIP_DOMAINS.has(domain)) continue;
-          const link = await insertMissing(
-            "link_insert",
-            "links",
-            "tweet_id,url",
-            {
-              tweet_id: tweet.tweet_id,
-              url: url.url,
-              expanded_url: url.expanded_url,
-              display_url: url.display_url,
-              domain,
-            },
-          );
-          result.links_extracted += link.added;
-        }
-      }
     }
 
     if (!storedBookmarks.has(tweet.tweet_id)) {
       // Same columns as the local sync. The source differs on purpose: the
       // local sync can seed its first checkpoint from "bird/bookmarks" rows,
       // and must not take these for its own.
-      const { added } = await insertMissing(
+      const added = await insertMissing(
         "interaction_insert",
         "tweet_interactions",
         "tweet_id,interaction_type",
@@ -385,7 +368,20 @@ async function saveBookmarks(
           synced_at: new Date().toISOString(),
         },
       );
-      result.interactions_added += added;
+      result.interactions_added += added ?? 0;
+    }
+
+    // Also for a stored post, whose links an earlier run may have missed.
+    for (const { url, expanded_url, display_url } of links) {
+      const domain = extractDomain(expanded_url ?? url);
+      if (shouldSkipLinkDomain(domain)) continue;
+      const link = { tweet_id: tweet.tweet_id, url, expanded_url, display_url, domain };
+      const keys = linkKeys(link);
+      if (keys.some((key) => storedLinks.has(key))) continue;
+      const added = await insertMissing("link_insert", "links", "tweet_id,url", link);
+      if (added === null) continue;
+      result.links_extracted += added;
+      for (const key of keys) storedLinks.add(key);
     }
   }
 }
@@ -408,35 +404,29 @@ async function embedPending(
   limit: number,
   result: SyncResult,
 ): Promise<void> {
-  const { data, error } = await supabase
+  const query = supabase
     .from("tweets")
     .select("tweet_id, content, author_username, author_name")
     .is("embedding", null)
     .limit(limit);
-  if (error) result.errors.push(dbError("embedding_lookup", error));
+  const tweets = await queryRows("embedding_lookup", query, result.errors);
 
   const deadline = Date.now() + EMBEDDING_BUDGET_MS;
-  for (const tweet of data ?? []) {
+  for (const tweet of tweets ?? []) {
     if (Date.now() > deadline) break;
     try {
       const embedding = await requestEmbedding(
         createTweetEmbeddingText(tweet),
         config,
       );
-      const { error: updateError } = await supabase
-        .from("tweets")
-        .update({ embedding, processed_at: new Date().toISOString() })
-        .eq("tweet_id", tweet.tweet_id);
-      if (updateError) {
-        result.errors.push(dbError("embedding_update", updateError));
-      } else {
-        result.embeddings_generated++;
-      }
-    } catch (error) {
-      // requestEmbedding throws provider name and status only.
-      result.errors.push(
-        error instanceof Error ? error.message : "embedding_failed",
+      result.embeddings_generated += await saveTweetEmbedding(
+        supabase,
+        tweet.tweet_id,
+        embedding,
+        result.errors,
       );
+    } catch (error) {
+      result.errors.push(embeddingErrorLabel(error));
     }
   }
 }
@@ -520,7 +510,7 @@ Deno.serve(async (req) => {
   }
 
   // Step 3: Record sync state
-  const { error: recordError } = await supabase.from("sync_state").insert({
+  const run = {
     last_sync_at: new Date().toISOString(),
     tweets_added: result.tweets_added,
     links_processed: result.links_extracted,
@@ -545,8 +535,8 @@ Deno.serve(async (req) => {
       errors_count: result.errors.length,
       errors: result.errors.slice(0, 20),
     },
-  });
-  if (recordError) result.errors.push(dbError("sync_state_insert", recordError));
+  };
+  await recordRun(supabase, run, result.errors);
 
   const errorMessage = summarizeErrors(result.errors);
   console.log("Sync finished:", JSON.stringify(result));

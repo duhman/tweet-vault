@@ -90,3 +90,28 @@ export function isUnavailable(item) {
 export function unwrapPost(result) {
   return isEmptyValue(result?.tweet) ? result : result.tweet;
 }
+
+// The full text of a long post. `legacy.full_text` holds only its preview.
+// Reads the same positions as Bird does for the local sync.
+export function postText(post) {
+  const note = post?.note_tweet?.note_tweet_results?.result;
+  return [
+    note?.text,
+    note?.richtext?.text,
+    note?.rich_text?.text,
+    note?.content?.text,
+    note?.content?.richtext?.text,
+    note?.content?.rich_text?.text,
+    post?.legacy?.full_text,
+  ]
+    .map((text) => (typeof text === "string" ? text.trim() : ""))
+    .find(Boolean);
+}
+
+// The links of a post, from the full text of a long post and from its preview.
+export function postUrls(post) {
+  const note = post?.note_tweet?.note_tweet_results?.result;
+  return [note?.entity_set?.urls, post?.legacy?.entities?.urls]
+    .flatMap((urls) => (Array.isArray(urls) ? urls : []))
+    .filter((link) => typeof link?.url === "string" && link.url);
+}

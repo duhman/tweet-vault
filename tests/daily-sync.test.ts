@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { extractTweetText } from "@steipete/bird/dist/lib/twitter-client-utils.js";
+import { postText } from "../shared/timeline.js";
 import { accountKey, collectUntilOverlap, loadContinuity } from "../src/process/continuity.js";
 import { memoryDb, runFunction } from "./support/edge-function.js";
 import { readTables, runCli } from "./support/run-continuous-cli.js";
@@ -125,21 +127,19 @@ test("a rerun adds nothing and leaves stored rows as they are", async () => {
     assert.deepEqual(db.tables[table], before[table], table);
 });
 
-test("a row stored by another run after the lookup is kept", async () => {
+test("adds the bookmark when another run stores the post after the lookup", async () => {
   const db = memoryDb();
   db.fail = (table, op) => {
-    if (table === "tweets" && op !== "update" && !db.tables.tweets.length) {
+    if (table === "tweets" && op !== "update" && !db.tables.tweets.length)
       db.tables.tweets.push({ id: 1, tweet_id: "1", content: "other run", embedding: VECTOR });
-      db.tables.tweet_interactions.push({ tweet_id: "1", interaction_type: "bookmark", source: "bird/bookmarks" });
-    }
     return null;
   };
-  const { status } = await sync(db, feed(post("1")));
+  const { status, state } = await sync(db, feed(post("1")));
   assert.equal(status, 200);
-  assert.equal(db.tables.tweets[0].content, "other run");
-  assert.deepEqual(db.tables.tweet_interactions, [
-    { tweet_id: "1", interaction_type: "bookmark", source: "bird/bookmarks" },
-  ]);
+  assert.deepEqual(db.tables.tweets.map((t) => t.content), ["other run"]);
+  assert.deepEqual(bookmarks(db), ["1"]);
+  assert.equal(state.tweets_added, 0);
+  assert.equal(state.metadata.interactions_added, 1);
 });
 
 test("reads wrapped posts and every timeline instruction", async () => {
@@ -305,7 +305,7 @@ test("process-tweets keeps database messages out of its records", async () => {
   const db = memoryDb({ tweets: [{ id: 1, tweet_id: "1", content: "text" }] });
   db.fail = (table) => (table === "tweets" ? { code: "57014", message: "SECRET" } : null);
   const { reply } = await runFunction("process-tweets", { db, env: ENV, fetch: embedded });
-  assert.deepEqual(reply.errors, ["Failed to update tweet 1: 57014"]);
+  assert.deepEqual(reply.errors, ["tweet_embedding_update_57014"]);
 });
 
 test("process-tweets does not repeat a wrong provider setting", async () => {
@@ -313,6 +313,274 @@ test("process-tweets does not repeat a wrong provider setting", async () => {
   const { status, reply } = await runFunction("process-tweets", { db: memoryDb(), env, fetch: embedded });
   assert.equal(status, 500);
   assert.deepEqual(reply, { error: "embedding_not_configured" });
+});
+
+// The next tests send the requests of the pinned Supabase client to a stub, as
+// that client reports an empty 404 as success.
+type Answer = (table: string, method: string, url: URL, body: any) => Response | undefined;
+async function overHttp(name: string, answer: Answer) {
+  const requests: Array<{ table: string; method: string; url: URL; body: any }> = [];
+  const result = await runFunction(name, {
+    env: ENV,
+    fetch: (url, init) => {
+      if (url.hostname === "x.com") return Response.json(feed(post("1")));
+      if (url.hostname !== "db.invalid") return embedded();
+      const table = url.pathname.split("/").pop()!;
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ table, method, url, body });
+      return answer(table, method, url, body) ?? Response.json(method === "GET" ? [] : [{ id: 1, tweet_id: "1" }]);
+    },
+  });
+  return { ...result, requests };
+}
+const empty404 = () => new Response(null, { status: 404 });
+
+test("a run through the pinned client records its state", async () => {
+  const { status, reply, requests } = await overHttp("tweet-vault-sync", () => undefined);
+  assert.equal(status, 200, JSON.stringify(reply));
+  const state = requests.find((r) => r.table === "sync_state")!;
+  assert.equal(state.body.error_message, null);
+  assert.equal(state.body.metadata.interactions_added, 1);
+});
+
+test("an ignored conflict is not a failure", async () => {
+  const { status, reply } = await overHttp("tweet-vault-sync", (table, method) =>
+    method === "POST" && table !== "sync_state" ? Response.json([]) : undefined,
+  );
+  assert.equal(status, 200);
+  assert.equal(reply.interactions_added, 0);
+});
+
+for (const [table, label] of [
+  ["tweets", "tweet_insert_unconfirmed"],
+  ["tweet_interactions", "interaction_insert_unconfirmed"],
+  ["sync_state", "sync_state_insert_unconfirmed"],
+]) {
+  test("an empty 404 for " + table + " is a failed write", async () => {
+    const { status, reply, requests } = await overHttp("tweet-vault-sync", (t, method) =>
+      t === table && method === "POST" ? empty404() : undefined,
+    );
+    assert.equal(status, 500);
+    assert.equal(reply.error_message, label);
+    const state = requests.find((r) => r.table === "sync_state")!;
+    assert.equal(state.body.error_message, table === "sync_state" ? null : label);
+  });
+}
+
+for (const name of ["tweet-vault-sync", "process-tweets"]) {
+  test(name + " needs one stored sync_state row", async () => {
+    for (const response of [empty404, () => Response.json([]), () => Response.json([{ id: 1 }, { id: 2 }])]) {
+      const { status, reply } = await overHttp(name, (table) =>
+        table === "sync_state" ? response() : undefined,
+      );
+      assert.equal(status, 500);
+      assert.deepEqual(reply.errors, ["sync_state_insert_unconfirmed"]);
+    }
+    const { status, reply } = await overHttp(name, (table) =>
+      table === "sync_state"
+        ? Response.json({ code: "57014", message: "SECRET" }, { status: 500 })
+        : undefined,
+    );
+    assert.equal(status, 500);
+    assert.deepEqual(reply.errors, ["sync_state_insert_57014"]);
+  });
+
+  test(name + " embeds through the pinned client only where none is stored", async () => {
+    const { requests, reply } = await overHttp(name, (table, method, url) => {
+      if (table !== "tweets") return undefined;
+      if (method === "GET" && url.searchParams.get("embedding") === "is.null")
+        return Response.json([{ id: 1, tweet_id: "1", content: "text" }]);
+      // The post already has a processed_at.
+      return method === "PATCH" && url.searchParams.has("processed_at") ? Response.json([]) : undefined;
+    });
+    assert.deepEqual(reply.errors, []);
+    assert.equal(reply.embeddings_generated ?? reply.tweets_embedded, 1);
+    const patches = requests.filter((r) => r.method === "PATCH");
+    assert.equal(patches.length, 2);
+    for (const { url } of patches) assert.equal(url.searchParams.get("embedding"), "is.null");
+    assert.equal(patches[0].url.searchParams.get("processed_at"), "is.null");
+    assert.ok(patches[0].body.processed_at);
+    assert.deepEqual(Object.keys(patches[1].body), ["embedding"]);
+  });
+}
+
+test("a failed link is added by the next healthy run, once", async () => {
+  const urls = [
+    { url: "https://t.co/a", expanded_url: "https://example.com/a" },
+    { url: "https://t.co/b", expanded_url: "https://example.com/b" },
+  ];
+  const db = memoryDb();
+  db.fail = (table, _op, row) =>
+    table === "links" && row.url === "https://t.co/a" ? { code: "57014", message: "SECRET" } : null;
+  const data = feed(post("1", { entities: { urls } }));
+  const first = await sync(db, data);
+  assert.equal(first.status, 500);
+  assert.equal(first.state.error_message, "link_insert_57014");
+  assert.equal(db.tables.links.length, 1);
+  db.fail = () => null;
+  const second = await sync(db, data);
+  assert.equal(second.status, 200);
+  assert.equal(second.state.links_processed, 1);
+  assert.deepEqual(db.tables.links.map((l) => l.url).sort(), ["https://t.co/a", "https://t.co/b"]);
+  const before = structuredClone(db.tables.links);
+  const third = await sync(db, data);
+  assert.equal(third.status, 200);
+  assert.equal(third.state.links_processed, 0);
+  assert.deepEqual(db.tables.links, before);
+});
+
+test("a link the local sync stored by its target is not added again", async () => {
+  const urls = [{ url: "https://t.co/a", expanded_url: "https://example.com/a" }];
+  const db = memoryDb({
+    tweets: [{ id: 1, tweet_id: "1", content: "text", embedding: VECTOR }],
+    links: [{ id: 1, tweet_id: "1", url: "https://example.com/a" }],
+  });
+  const { status } = await sync(db, feed(post("1", { entities: { urls } })));
+  assert.equal(status, 200);
+  assert.equal(db.tables.links.length, 1);
+});
+
+// A link that process-tweets embeds without fetching its page first.
+const readyLink = () => ({
+  id: 1,
+  tweet_id: "1",
+  url: "https://example.com",
+  title: "Title",
+  description: "Description",
+  domain: "example.com",
+  embedding: null as unknown,
+});
+const pendingDb = () =>
+  memoryDb({
+    tweets: [{ id: 1, tweet_id: "1", content: "text 1" }],
+    links: [readyLink()],
+  });
+const embed = (name: string, db: ReturnType<typeof memoryDb>, respond: Reply, extra = {}) =>
+  runFunction(name, {
+    db,
+    env: { ...ENV, ...extra },
+    fetch: (url) => (url.hostname === "x.com" ? Response.json(feed(post("1"))) : respond()),
+  });
+
+for (const name of ["tweet-vault-sync", "process-tweets"]) {
+  const count = name === "process-tweets" ? 2 : 1;
+
+  test(name + " rejects a malformed embedding without repeating it", async () => {
+    const words = Array(1536).fill("SECRET");
+    for (const bad of ["SECRET", { length: "SECRET" }, words, [1, 2]]) {
+      for (const [provider, extra] of [["openrouter", {}], ["gemini", GEMINI]] as const) {
+        const db = pendingDb();
+        const { reply } = await embed(
+          name,
+          db,
+          () => Response.json({ data: [{ index: 0, embedding: bad }], embedding: { values: bad } }),
+          extra,
+        );
+        assert.equal(reply.errors.length, count);
+        for (const error of reply.errors)
+          assert.match(error, new RegExp(`${provider} returned an unexpected embedding shape( for 1 input\\(s\\))?$`));
+        assert.ok(!db.tables.tweets[0].embedding && !db.tables.links[0].embedding);
+      }
+    }
+  });
+
+  test(name + " does not repeat a thrown update error or an unknown code", async () => {
+    const fails = [
+      () => {
+        throw new Error("SECRET row value");
+      },
+      () => ({ code: "SECRET", message: "SECRET" }),
+    ];
+    for (const fail of fails) {
+      const db = pendingDb();
+      db.fail = (_table, op) => (op === "update" ? fail() : null);
+      const { reply, state } = await embed(name, db, embedded);
+      const labels = ["tweet_embedding_update", "link_embedding_update"].slice(0, count);
+      assert.deepEqual(reply.errors, labels);
+      assert.deepEqual(state.metadata.errors, labels);
+    }
+  });
+
+  test(name + " keeps an embedding that another run stored meanwhile", async () => {
+    const db = pendingDb();
+    const { reply } = await embed(name, db, () => {
+      Object.assign(db.tables.tweets[0], { embedding: "newer", processed_at: DATE });
+      db.tables.links[0].embedding = "newer";
+      return embedded();
+    });
+    assert.equal(db.tables.tweets[0].embedding, "newer");
+    assert.equal(db.tables.tweets[0].processed_at, DATE);
+    assert.equal(db.tables.links[0].embedding, "newer");
+    assert.equal(reply.embeddings_generated ?? reply.tweets_embedded + reply.links_embedded, 0);
+    assert.deepEqual(reply.errors, []);
+  });
+
+  test(name + " keeps an existing processed_at", async () => {
+    const db = pendingDb();
+    db.tables.tweets[0].processed_at = DATE;
+    await embed(name, db, embedded);
+    assert.deepEqual(db.tables.tweets[0].embedding, VECTOR);
+    assert.equal(db.tables.tweets[0].processed_at, DATE);
+    const fresh = pendingDb();
+    await embed(name, fresh, embedded);
+    assert.ok(fresh.tables.tweets[0].processed_at);
+  });
+}
+
+function longPost(id: string): any {
+  const link = (name: string) => ({ url: "https://t.co/" + name, expanded_url: "https://example.com/" + name });
+  return {
+    ...post(id, { full_text: "short preview", entities: { urls: [link("a"), link("b")] } }),
+    note_tweet: {
+      note_tweet_results: {
+        result: { text: "the full text of a long post", entity_set: { urls: [link("b"), link("c")] } },
+      },
+    },
+  };
+}
+
+test("stores and embeds the full text and all links of a long post", async () => {
+  const db = memoryDb({ tweets: [{ id: 1, tweet_id: "2", content: "short preview", embedding: VECTOR }] });
+  const inputs: string[] = [];
+  await runFunction("tweet-vault-sync", {
+    db,
+    env: ENV,
+    fetch: (url, init) => {
+      if (url.hostname === "x.com") return Response.json(feed(longPost("1"), longPost("2")));
+      inputs.push(...JSON.parse(String(init?.body)).input);
+      return embedded();
+    },
+  });
+  const [stored, added] = db.tables.tweets;
+  assert.equal(added.content, "the full text of a long post");
+  assert.equal("links" in added, false);
+  assert.equal(inputs.length, 1);
+  assert.match(inputs[0], /the full text of a long post/);
+  assert.deepEqual(
+    db.tables.links.filter((l) => l.tweet_id === "1").map((l) => l.url).sort(),
+    ["https://t.co/a", "https://t.co/b", "https://t.co/c"],
+  );
+  // A stored post keeps its text.
+  assert.equal(stored.content, "short preview");
+});
+
+test("reads the same post text as the local sync", () => {
+  const note = (result: unknown) => ({ note_tweet: { note_tweet_results: { result } } });
+  for (const extra of [
+    {},
+    note({}),
+    note({ text: " " }),
+    note({ text: " full " }),
+    note({ richtext: { text: "rich" } }),
+    note({ rich_text: { text: "rich" } }),
+    note({ content: { text: "content" } }),
+    note({ content: { richtext: { text: "rich content" } } }),
+    note({ content: { rich_text: { text: "rich content" } } }),
+  ]) {
+    const result = { ...post("1"), ...extra };
+    assert.equal(postText(result), extractTweetText(result));
+  }
 });
 
 // The local sync finds known posts through the anchors in its own sync_state

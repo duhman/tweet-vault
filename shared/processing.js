@@ -249,6 +249,20 @@ const EMBEDDING_TIMEOUT_MS = 15_000;
 // Errors from here end up in logs, sync_state and HTTP replies. They name the
 // provider and status only: a response body can echo the request, and a network
 // error can contain the full request URL.
+export class EmbeddingError extends Error {}
+
+export function embeddingErrorLabel(error) {
+  return error instanceof EmbeddingError ? error.message : "embedding_failed";
+}
+
+function isEmbedding(value, dimensions) {
+  return (
+    Array.isArray(value) &&
+    value.length === dimensions &&
+    value.every(Number.isFinite)
+  );
+}
+
 async function postForEmbeddings(provider, url, headers, payload) {
   let response;
   try {
@@ -259,16 +273,16 @@ async function postForEmbeddings(provider, url, headers, payload) {
       signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
     });
   } catch {
-    throw new Error(`${provider} embedding request failed`);
+    throw new EmbeddingError(`${provider} embedding request failed`);
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    throw new Error(`${provider} embedding API error: ${response.status}`);
+    throw new EmbeddingError(`${provider} embedding API error: ${response.status}`);
   }
   try {
     return await response.json();
   } catch {
-    throw new Error(`${provider} embedding API returned invalid JSON`);
+    throw new EmbeddingError(`${provider} embedding API returned invalid JSON`);
   }
 }
 
@@ -292,10 +306,10 @@ export async function requestOpenAICompatibleEmbeddings(input, config) {
     embeddings.length !== inputs.length ||
     embeddings.some(
       (embedding) =>
-        !Array.isArray(embedding) || embedding.length !== config.dimensions,
+        !isEmbedding(embedding, config.dimensions),
     )
   ) {
-    throw new Error(
+    throw new EmbeddingError(
       `${config.name} returned an unexpected embedding shape for ${inputs.length} input(s)`,
     );
   }
@@ -318,9 +332,9 @@ export async function requestEmbedding(text, config) {
       outputDimensionality: EMBEDDING_DIMENSIONS,
     },
   );
-  const embedding = body?.embedding?.values ?? [];
-  if (embedding.length !== EMBEDDING_DIMENSIONS) {
-    throw new Error(`Unexpected embedding dim ${embedding.length}`);
+  const embedding = body?.embedding?.values;
+  if (!isEmbedding(embedding, EMBEDDING_DIMENSIONS)) {
+    throw new EmbeddingError(`${config.name} returned an unexpected embedding shape`);
   }
   return embedding;
 }

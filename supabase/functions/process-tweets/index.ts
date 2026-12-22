@@ -2,9 +2,15 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.0";
 import {
+  queryRows,
+  recordRun,
+  saveTweetEmbedding,
+} from "../../../shared/edge.js";
+import {
   DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
   createLinkEmbeddingText,
   createTweetEmbeddingText,
+  embeddingErrorLabel,
   fetchLinkMetadataWithStrategy,
   getEmbeddingProviderConfig,
   getEmbeddingProviderMetadata,
@@ -21,8 +27,8 @@ const corsHeaders = {
 
 const SCHEMA = Deno.env.get("SUPABASE_SCHEMA") || "tweet_vault";
 
-// Goes to sync_state and the HTTP reply. Holds database error codes and the
-// fixed messages of requestEmbedding, never database or provider text.
+// Goes to sync_state and the HTTP reply. Errors are fixed labels with a status
+// or database code, never database or provider text.
 interface ProcessResult {
   tweets_embedded: number;
   links_metadata_fetched: number;
@@ -108,51 +114,43 @@ Deno.serve(async (req) => {
       errors: [],
     };
 
-    const { data: tweetsToEmbed, error: tweetsError } = await supabase
-      .from("tweets")
-      .select("id, tweet_id, content, author_username, author_name")
-      .is("embedding", null)
-      .limit(20);
-
-    if (tweetsError) {
-      result.errors.push(`Failed to fetch tweets: ${tweetsError.code || "unknown"}`);
-    } else {
-      for (const tweet of tweetsToEmbed ?? []) {
-        try {
-          const text = createTweetEmbeddingText(tweet);
-          const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
-
-          const { error: updateError } = await supabase
-            .from("tweets")
-            .update({ embedding, processed_at: new Date().toISOString() })
-            .eq("tweet_id", tweet.tweet_id);
-
-          if (updateError) {
-            result.errors.push(
-              `Failed to update tweet ${tweet.tweet_id}: ${updateError.code || "unknown"}`,
-            );
-          } else {
-            result.tweets_embedded += 1;
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "unknown";
-          result.errors.push(`Failed to embed tweet ${tweet.tweet_id}: ${message}`);
-        }
+    const tweetsToEmbed = await queryRows(
+      "tweet_lookup",
+      supabase
+        .from("tweets")
+        .select("id, tweet_id, content, author_username, author_name")
+        .is("embedding", null)
+        .limit(20),
+      result.errors,
+    );
+    for (const tweet of tweetsToEmbed ?? []) {
+      try {
+        const text = createTweetEmbeddingText(tweet);
+        const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
+        result.tweets_embedded += await saveTweetEmbedding(
+          supabase,
+          tweet.tweet_id,
+          embedding,
+          result.errors,
+        );
+      } catch (error) {
+        result.errors.push(`tweet: ${embeddingErrorLabel(error)}`);
       }
     }
 
-    const { data: linkCandidates, error: linksError } = await supabase
-      .from("links")
-      .select("id, url, expanded_url, title, fetch_error, fetched_at")
-      .is("title", null)
-      .order("id", { ascending: true })
-      .limit(80);
-
-    if (linksError) {
-      result.errors.push(`Failed to fetch links: ${linksError.code || "unknown"}`);
-    } else {
+    const linkCandidates = await queryRows(
+      "link_lookup",
+      supabase
+        .from("links")
+        .select("id, url, expanded_url, title, fetch_error, fetched_at")
+        .is("title", null)
+        .order("id", { ascending: true })
+        .limit(80),
+      result.errors,
+    );
+    if (linkCandidates) {
       const linksToFetch = selectLinksForMetadataProcessing(
-        linkCandidates ?? [],
+        linkCandidates,
         10,
         DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
       );
@@ -184,56 +182,44 @@ Deno.serve(async (req) => {
           updates.fetch_error = null;
         }
 
-        const { error: updateError } = await supabase
-          .from("links")
-          .update(updates)
-          .eq("id", link.id);
-
-        if (updateError) {
-          result.errors.push(
-            `Failed to update link ${link.id}: ${updateError.code || "unknown"}`,
-          );
-        } else if (metadata.ok) {
-          result.links_metadata_fetched += 1;
-        }
+        const updated = await queryRows(
+          "link_update",
+          supabase.from("links").update(updates).eq("id", link.id).select("id"),
+          result.errors,
+        );
+        if (metadata.ok) result.links_metadata_fetched += updated?.length ?? 0;
       }
     }
 
-    const { data: linkEmbeddingCandidates, error: embedLinksError } = await supabase
-      .from("links")
-      .select("id, url, title, description, domain, embedding")
-      .limit(60);
-
-    if (embedLinksError) {
-      result.errors.push(
-        `Failed to fetch links for embedding: ${embedLinksError.code || "unknown"}`,
-      );
-    } else {
-      for (const link of (linkEmbeddingCandidates ?? []).filter(isLinkReadyForEmbedding).slice(0, 10)) {
-        try {
-          const text = createLinkEmbeddingText(link);
-          const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
-
-          const { error: updateError } = await supabase
+    const linkEmbeddingCandidates = await queryRows(
+      "link_embedding_lookup",
+      supabase
+        .from("links")
+        .select("id, url, title, description, domain, embedding")
+        .limit(60),
+      result.errors,
+    );
+    for (const link of (linkEmbeddingCandidates ?? []).filter(isLinkReadyForEmbedding).slice(0, 10)) {
+      try {
+        const text = createLinkEmbeddingText(link);
+        const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
+        const updated = await queryRows(
+          "link_embedding_update",
+          supabase
             .from("links")
             .update({ embedding })
-            .eq("id", link.id);
-
-          if (updateError) {
-            result.errors.push(
-              `Failed to update link embedding ${link.id}: ${updateError.code || "unknown"}`,
-            );
-          } else {
-            result.links_embedded += 1;
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "unknown";
-          result.errors.push(`Failed to embed link ${link.id}: ${message}`);
-        }
+            .eq("id", link.id)
+            .is("embedding", null)
+            .select("id"),
+          result.errors,
+        );
+        result.links_embedded += updated?.length ?? 0;
+      } catch (error) {
+        result.errors.push(`link: ${embeddingErrorLabel(error)}`);
       }
     }
 
-    await supabase.from("sync_state").insert({
+    const run = {
       last_sync_at: new Date().toISOString(),
       tweets_added: 0,
       links_processed: result.links_metadata_fetched,
@@ -254,9 +240,11 @@ Deno.serve(async (req) => {
         errors_count: result.errors.length,
         errors: result.errors.slice(0, 20),
       },
-    });
+    };
+    const recorded = await recordRun(supabase, run, result.errors);
 
     return new Response(JSON.stringify(result), {
+      status: recorded ? 200 : 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch {
