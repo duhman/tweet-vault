@@ -185,7 +185,7 @@ export function getConfiguredEmbeddingProviderName(env = {}) {
   if (configuredProvider) {
     if (!EMBEDDING_PROVIDER_NAMES.has(configuredProvider)) {
       throw new Error(
-        `Unsupported EMBEDDING_PROVIDER "${configuredProvider}". Use openrouter, openai, or gemini.`,
+        "Unsupported EMBEDDING_PROVIDER. Use openrouter, openai, or gemini.",
       );
     }
     return configuredProvider;
@@ -244,55 +244,99 @@ export function getEmbeddingProviderConfig(env = {}) {
   };
 }
 
-export function requestOpenAICompatibleEmbeddings(input, config) {
+const EMBEDDING_TIMEOUT_MS = 15_000;
+
+// Errors from here end up in logs, sync_state and HTTP replies. They name the
+// provider and status only: a response body can echo the request, and a network
+// error can contain the full request URL.
+export class EmbeddingError extends Error {}
+
+export function embeddingErrorLabel(error) {
+  return error instanceof EmbeddingError ? error.message : "embedding_failed";
+}
+
+function isEmbedding(value, dimensions) {
+  return (
+    Array.isArray(value) &&
+    value.length === dimensions &&
+    value.every(Number.isFinite)
+  );
+}
+
+async function postForEmbeddings(provider, url, headers, payload) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
+    });
+  } catch {
+    throw new EmbeddingError(`${provider} embedding request failed`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new EmbeddingError(`${provider} embedding API error: ${response.status}`);
+  }
+  try {
+    return await response.json();
+  } catch {
+    throw new EmbeddingError(`${provider} embedding API returned invalid JSON`);
+  }
+}
+
+export async function requestOpenAICompatibleEmbeddings(input, config) {
   const inputs = Array.isArray(input) ? input : [input];
   const baseUrl = String(config.baseUrl || "").replace(/\/$/, "");
-  return fetch(`${baseUrl}/embeddings`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
+  const body = await postForEmbeddings(
+    config.name,
+    `${baseUrl}/embeddings`,
+    { Authorization: `Bearer ${config.apiKey}` },
+    { model: config.model, input: inputs, dimensions: config.dimensions },
+  );
+
+  const embeddings = Array.isArray(body?.data)
+    ? body.data
+        .slice()
+        .sort((left, right) => (left?.index ?? 0) - (right?.index ?? 0))
+        .map((item) => item?.embedding)
+    : [];
+  if (
+    embeddings.length !== inputs.length ||
+    embeddings.some(
+      (embedding) =>
+        !isEmbedding(embedding, config.dimensions),
+    )
+  ) {
+    throw new EmbeddingError(
+      `${config.name} returned an unexpected embedding shape for ${inputs.length} input(s)`,
+    );
+  }
+
+  return embeddings;
+}
+
+// One embedding from the configured provider, for the Edge Functions.
+export async function requestEmbedding(text, config) {
+  const input = clampEmbeddingInput(text);
+  if (config.name !== EMBEDDING_PROVIDER_GEMINI) {
+    return (await requestOpenAICompatibleEmbeddings(input, config))[0];
+  }
+  const body = await postForEmbeddings(
+    config.name,
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_EMBEDDING_MODEL}:embedContent`,
+    { "x-goog-api-key": config.apiKey },
+    {
+      content: { parts: [{ text: input }] },
+      outputDimensionality: EMBEDDING_DIMENSIONS,
     },
-    body: JSON.stringify({
-      model: config.model,
-      input: inputs,
-      dimensions: config.dimensions,
-    }),
-  }).then(async (response) => {
-    const bodyText = await response.text();
-    if (!response.ok) {
-      throw new Error(
-        `${config.name} embedding API error: ${response.status} ${bodyText.slice(0, 300)}`,
-      );
-    }
-
-    let body;
-    try {
-      body = JSON.parse(bodyText);
-    } catch {
-      throw new Error(`${config.name} embedding API returned invalid JSON`);
-    }
-
-    const embeddings = Array.isArray(body?.data)
-      ? body.data
-          .slice()
-          .sort((left, right) => (left?.index ?? 0) - (right?.index ?? 0))
-          .map((item) => item?.embedding)
-      : [];
-    if (
-      embeddings.length !== inputs.length ||
-      embeddings.some(
-        (embedding) =>
-          !Array.isArray(embedding) || embedding.length !== config.dimensions,
-      )
-    ) {
-      throw new Error(
-        `${config.name} returned an unexpected embedding shape for ${inputs.length} input(s)`,
-      );
-    }
-
-    return embeddings;
-  });
+  );
+  const embedding = body?.embedding?.values;
+  if (!isEmbedding(embedding, EMBEDDING_DIMENSIONS)) {
+    throw new EmbeddingError(`${config.name} returned an unexpected embedding shape`);
+  }
+  return embedding;
 }
 
 export function getEmbeddingProviderMetadata(provider = EMBEDDING_PROVIDER_OPENROUTER) {

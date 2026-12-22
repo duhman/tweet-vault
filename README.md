@@ -249,7 +249,7 @@ If a later manual refresh erased legacy timestamps, `bun run sync --check-covera
 
 The optional remote jobs cover two processing surfaces:
 
-- `tweet-vault-sync`: acquisition job that fetches new X/Twitter bookmarks.
+- `tweet-vault-sync`: daily backup of the local sync. It reads the newest page of X/Twitter bookmarks, adds missing posts, links and bookmark interactions, and sets `sync_state.error_message` when something was not saved. It does not read likes.
 - `process-tweets`: enrichment job that fetches link metadata and generates pending embeddings.
 
 The safe cron template is `supabase/templates/tweet-vault-cron.sql`. It schedules acquisition first and a separate enrichment/backlog pass afterward.

@@ -30,6 +30,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.3",
+    "supabase-js-2.47.0": "npm:@supabase/supabase-js@2.47.0",
+    "supabase-js-2.49.4": "npm:@supabase/supabase-js@2.49.4",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0"
   },
