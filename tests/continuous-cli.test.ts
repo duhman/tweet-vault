@@ -13,6 +13,11 @@ for (const mode of [
   "checkpoint",
   "preview",
   "page",
+  "wrapped",
+  "tombstone",
+  "unparsed-like",
+  "unparsed-bookmark",
+  "unparsed-preview",
   "lost",
   "manual",
   "recover",
@@ -76,9 +81,54 @@ for (const mode of [
         }
         return;
       }
+      if (mode === "wrapped") {
+        // The 10th like is the wrapped post. It is stored and keeps its place
+        // in the new checkpoint window, so both match a run without a wrapper.
+        assert.equal(run.status, 0, output);
+        assert.match(output, /COMMIT continuous 3 7 true true 136 187/);
+        assert.doesNotMatch(output, /FEED_UNPARSED|FEED_GAP/);
+        return;
+      }
+      if (mode === "tombstone") {
+        assert.equal(run.status, 0, output);
+        assert.match(output, /FEED_UNAVAILABLE feed=like count=1\n/);
+        assert.match(output, /SYNC_RESULT status=ok/);
+        return;
+      }
       if (mode !== "success") assert.doesNotMatch(output, /WRITE sync_state/);
-      if (mode === "preview" || mode === "page")
+      if (mode === "preview" || mode === "unparsed-preview")
         assert.doesNotMatch(output, /WRITE/);
+      if (mode.startsWith("unparsed")) {
+        const feed = mode === "unparsed-bookmark" ? "bookmark" : "like";
+        assert.equal(run.status, 1, output);
+        assert.ok(
+          output.includes(
+            `FEED_UNPARSED feed=${feed} count=1 reasons=missing_text\n`,
+          ),
+          output,
+        );
+        assert.ok(
+          output.includes(
+            `FEED_GAP stage=twitter_${feed}s reason=Unparsed_feed_item\n`,
+          ),
+          output,
+        );
+        assert.ok(
+          output.includes(
+            `SYNC_RESULT status=failed stage=twitter_${feed}s class=other retryable=false\n`,
+          ),
+          output,
+        );
+        if (mode === "unparsed-like") assert.match(output, /SAVED 59 127\n/);
+        if (mode === "unparsed-bookmark")
+          assert.match(output, /SAVED 58 128\n/);
+        return;
+      }
+      if (mode === "page") {
+        // Bookmarks that were already read are stored without the likes.
+        assert.match(output, /SAVED 59 0\n/);
+        assert.match(output, /PARTIAL_SAVE bookmarks=59 likes=0 checkpoint=held/);
+      }
       if (mode === "page" || mode === "lost") {
         assert.equal(run.status, 1, output);
         assert.match(

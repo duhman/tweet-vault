@@ -1,6 +1,7 @@
 // Preloaded in a separate Bun process only. No live credentials or requests.
 import { TwitterClient } from "@steipete/bird";
 import { accountKey } from "../../src/process/continuity.js";
+import wrappedLike from "../fixtures/visibility-wrapped-like.json" with { type: "json" };
 
 const mode = process.env.TEST_CONTINUITY;
 if (!mode || process.env.SUPABASE_URL !== "https://db.invalid")
@@ -48,6 +49,22 @@ globalThis.fetch = (async (input, init) => {
         },
       },
     }));
+    const tenth = cursor === 0 ? entries[9].content.itemContent : undefined;
+    if (tenth && likes && mode === "wrapped")
+      tenth.tweet_results.result = structuredClone(wrappedLike);
+    if (
+      tenth &&
+      mode.startsWith("unparsed") &&
+      likes !== (mode === "unparsed-bookmark")
+    ) {
+      tenth.tweet_results.result.legacy = {};
+      tenth.tweet_results.result.source = "sensitive";
+    }
+    if (tenth && likes && mode === "tombstone")
+      tenth.tweet_results.result = {
+        __typename: "TweetTombstone",
+        tombstone: { text: { text: "sensitive" } },
+      };
     entries.push({
       content: { cursorType: "Bottom", value: String(cursor + 20) },
     });
@@ -103,6 +120,13 @@ globalThis.fetch = (async (input, init) => {
     } else {
       if (mode === "lost" && name === "tweet_interactions") body.pop();
       table[name].push(...body);
+      if (name === "tweet_interactions")
+        console.log(
+          "SAVED",
+          ...["bookmark", "like"].map(
+            (kind) => body.filter((r: any) => r.interaction_type === kind).length,
+          ),
+        );
     }
     return new Response(null, { status: 201 });
   }
