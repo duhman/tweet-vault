@@ -26,8 +26,8 @@ Use Playwright MCP to extract bookmarks from Twitter/X.
 
 5. **Import to database**: Run the import command:
    ```bash
-   cd ~/projects/personal/tweet-vault
-   npm run import ~/Downloads/tweet-vault-export.json
+   cd ~/projects/tweet-vault
+   bun run import ~/Downloads/tweet-vault-export.json
    ```
 
 ## Tweet Data Structure
@@ -35,26 +35,36 @@ Use Playwright MCP to extract bookmarks from Twitter/X.
 ```json
 {
   "id": "1234567890123456789",
-  "author_username": "username",
-  "author_name": "Display Name",
-  "content": "Tweet text content...",
+  "author": { "username": "username", "name": "Display Name" },
+  "text": "Tweet text content...",
   "created_at": "2024-01-15T10:30:00Z",
-  "media_urls": ["https://..."],
+  "media": ["https://..."],
   "metrics": {
     "likes": 42,
     "retweets": 10,
     "replies": 5
   },
-  "entities": {
-    "urls": [
-      {
-        "url": "https://t.co/abc",
-        "expanded_url": "https://example.com/article"
+  "raw": {
+    "legacy": {
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/abc",
+            "expanded_url": "https://example.com/article"
+          }
+        ]
       }
-    ]
+    }
   }
 }
 ```
+
+`id`, `author.username` and `text` are required; the importer skips tweets
+without them. Links go under `raw.legacy.entities.urls`, and `t.co` links
+without an `expanded_url` are skipped. Importing a tweet already in the vault
+overwrites its stored author username and text, and every other field the
+export has a value for (`raw` is replaced as a whole). Export only tweets that
+are missing or captured in full.
 
 ## Extraction Script (for Playwright)
 
@@ -73,9 +83,9 @@ document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
   if (tweetId && text) {
     tweets.push({
       id: tweetId,
-      author_username: username,
-      content: text,
-      created_at: new Date().toISOString(),
+      author: { username },
+      text,
+      created_at: article.querySelector("time")?.dateTime,
     });
   }
 });
