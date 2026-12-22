@@ -436,20 +436,109 @@ test("saves 100 posts and bookmarks before their 1300 links, in few requests", a
   }
 });
 
-test("a failed link batch does not stop the others or a bookmark", async () => {
-  const db = memoryDb();
+const rejects = (db: ReturnType<typeof memoryDb>, bad: string[]) => {
   db.fail = (table, _op, row) =>
-    table === "links" && row.url === "https://t.co/1-150" ? { code: "57014", message: "SECRET" } : null;
-  const data = feed(linked("1", 250), linked("2", 1));
-  const { status, state } = await sync(db, data);
-  assert.equal(status, 500);
-  assert.equal(state.error_message, "link_insert_57014");
-  assert.deepEqual(bookmarks(db), ["1", "2"]);
-  assert.equal(db.tables.links.length, 151);
-  db.fail = () => null;
-  assert.equal((await sync(db, data)).status, 200);
-  assert.equal(db.tables.links.length, 251);
+    table === "links" && bad.includes(row.url) ? { code: "22001", message: "SECRET" } : null;
+};
+
+for (const [name, bad, total] of [
+  ["one bad link", ["1-37"], 100],
+  ["several bad links", ["1-1", "1-2", "1-50", "1-100"], 100],
+  ["bad links in several batches", ["1-1", "1-150", "1-250"], 250],
+] as const) {
+  test(name + " leaves out only itself", async () => {
+    const db = memoryDb();
+    rejects(db, bad.map((id) => "https://t.co/" + id));
+    const data = feed(linked("1", total), post("2"));
+    const good = total - bad.length;
+    for (const added of [good, 0]) {
+      const { status, state } = await sync(db, data);
+      assert.equal(status, 500);
+      assert.equal(state.error_message, "link_insert_22001" + (bad.length > 1 ? ` x${bad.length}` : ""));
+      assert.equal(state.links_processed, added);
+      assert.equal(state.metadata.links_unsaved, bad.length);
+      assert.equal(db.tables.links.length, good);
+      assert.deepEqual(bookmarks(db), ["1", "2"]);
+    }
+    db.fail = () => null;
+    const { status, state } = await sync(db, data);
+    assert.equal(status, 200);
+    assert.equal(state.metadata.links_unsaved, 0);
+    assert.equal(new Set(db.tables.links.map((l) => l.url)).size, total);
+    assert.equal(db.tables.links.length, total);
+  });
+}
+
+const linkRun = async (count: number, respond: (urls: string[]) => Response) => {
+  const run = await overHttp(
+    "tweet-vault-sync",
+    (table, method, _url, body) =>
+      table === "links" && method === "POST" ? respond(body.map((l: any) => l.url)) : undefined,
+    feed(linked("1", count)),
+    { embeddingLimit: 0 },
+  );
+  const writes = run.requests.filter((r) => r.table === "links" && r.method === "POST");
+  const state = run.requests.find((r) => r.table === "sync_state")!.body;
+  assert.ok(run.requests.some((r) => r.table === "tweet_interactions" && r.method === "POST"));
+  return { ...run, state, writes: writes.length };
+};
+const rejected = () => Response.json({ code: "22001", message: "SECRET" }, { status: 400 });
+
+test("isolating one of 100 links takes at most 14 extra requests", async () => {
+  for (const k of [1, 50, 51, 100]) {
+    const { writes, state } = await linkRun(100, (urls) =>
+      urls.includes("https://t.co/1-" + k) ? rejected() : Response.json(urls),
+    );
+    assert.ok(writes <= 15, String(writes));
+    assert.equal(state.links_processed, 99);
+  }
 });
+
+test("only bad links stay within the maximum of extra requests", async () => {
+  const one = await linkRun(100, rejected);
+  assert.equal(one.writes, 1 + 198);
+  assert.equal(one.state.error_message, "link_insert_22001 x100");
+
+  const many = await linkRun(1300, rejected);
+  assert.equal(many.status, 500);
+  assert.equal(many.writes, 13 + 200);
+  assert.equal(many.state.error_message, "links_not_attempted");
+  assert.equal(many.state.metadata.links_unsaved, 1300);
+});
+
+test("tries every full batch before it splits a rejected one", async () => {
+  const sizes: number[] = [];
+  const { state } = await linkRun(1300, (urls) => {
+    sizes.push(urls.length);
+    return Number(urls[0].split("-")[1]) <= 1200 ? rejected() : Response.json(urls);
+  });
+  assert.deepEqual(sizes.slice(0, 14), [...Array(13).fill(100), 50]);
+  assert.equal(state.links_processed, 100);
+  assert.equal(state.metadata.links_unsaved, 1200);
+});
+
+for (const [name, label, respond] of [
+  [
+    "an unreachable database",
+    "link_insert",
+    () => {
+      throw new TypeError("SECRET");
+    },
+  ],
+  ["a request timeout", "link_insert", () => { throw new DOMException("SECRET", "TimeoutError"); }],
+  ["a statement timeout", "link_insert_57014", () => Response.json({ code: "57014" }, { status: 500 })],
+  ["refused access", "link_insert_42501", () => Response.json({ code: "42501" }, { status: 403 })],
+  ["a refused key", "link_insert_HTTP401", () => new Response("SECRET", { status: 401 })],
+  ["a gateway error", "link_insert_HTTP503", () => new Response("SECRET", { status: 503 })],
+] as Array<[string, string, () => Response]>) {
+  test(name + " ends the link writes without splitting", async () => {
+    const { status, state, writes } = await linkRun(250, respond);
+    assert.equal(status, 500);
+    assert.equal(writes, 1);
+    assert.equal(state.error_message, label);
+    assert.equal(state.metadata.links_unsaved, 250);
+  });
+}
 
 test("combines the copies of one post in either order", async () => {
   const full = longPost("1");
@@ -597,17 +686,16 @@ test("a failed link is added by the next healthy run, once", async () => {
   ];
   const db = memoryDb();
   db.fail = (table, _op, row) =>
-    table === "links" && row.url === "https://t.co/a" ? { code: "57014", message: "SECRET" } : null;
+    table === "links" && row.url === "https://t.co/a" ? { code: "22001", message: "SECRET" } : null;
   const data = feed(post("1", { entities: { urls } }));
   const first = await sync(db, data);
   assert.equal(first.status, 500);
-  assert.equal(first.state.error_message, "link_insert_57014");
-  // Both links are in one batch, which is written as a whole or not at all.
-  assert.equal(db.tables.links.length, 0);
+  assert.equal(first.state.error_message, "link_insert_22001");
+  assert.equal(db.tables.links.length, 1);
   db.fail = () => null;
   const second = await sync(db, data);
   assert.equal(second.status, 200);
-  assert.equal(second.state.links_processed, 2);
+  assert.equal(second.state.links_processed, 1);
   assert.deepEqual(db.tables.links.map((l) => l.url).sort(), ["https://t.co/a", "https://t.co/b"]);
   const before = structuredClone(db.tables.links);
   const third = await sync(db, data);

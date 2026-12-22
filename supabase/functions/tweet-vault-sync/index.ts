@@ -79,6 +79,7 @@ interface SyncResult {
   tweets_added: number;
   interactions_added: number;
   links_extracted: number;
+  links_unsaved: number;
   embeddings_generated: number;
   embedding_provider: string;
   errors: string[];
@@ -92,6 +93,12 @@ const LOOKUP_CHUNK_SIZE = 100;
 // Smaller, because a reply holds at most 1000 rows and a post can have many links.
 const LINK_LOOKUP_CHUNK_SIZE = 20;
 const LINK_BATCH_SIZE = 100;
+// For splitting rejected batches. Isolating one link of 100 takes up to 14
+// requests, and a batch in which every link is bad takes 198.
+const MAX_EXTRA_LINK_REQUESTS = 200;
+// The database refused a row: bad data (22), a constraint (23), a size limit
+// such as a url too long for the index (54), or a trigger (P0001).
+const REJECTED_LINK = /^link_insert_(2[23]|54|P0001)/;
 
 // The message is a fixed label that is safe to log and store.
 class SyncError extends Error {}
@@ -422,7 +429,7 @@ async function saveBookmarks(
 
 // Adds the missing links of all posts, also of stored ones, whose links an
 // earlier run may have missed. Runs after the bookmarks, so that links cannot
-// hold them back. A rejected link holds back its batch, but not the others.
+// hold them back. A rejected batch is split until the bad link is alone.
 async function saveLinks(
   supabase: any,
   tweets: ParsedTweet[],
@@ -465,16 +472,35 @@ async function saveLinks(
     }
   }
 
+  const queue: Array<typeof missing> = [];
   for (let i = 0; i < missing.length; i += LINK_BATCH_SIZE) {
+    queue.push(missing.slice(i, i + LINK_BATCH_SIZE));
+  }
+  result.links_unsaved = missing.length;
+  let requestsLeft = queue.length + MAX_EXTRA_LINK_REQUESTS;
+  // Parts of a rejected batch go to the end, so every full batch is tried first.
+  for (let batch = queue.shift(); batch; batch = queue.shift()) {
+    if (requestsLeft-- === 0) {
+      result.errors.push("links_not_attempted");
+      return;
+    }
     const query = supabase
       .from("links")
-      .upsert(missing.slice(i, i + LINK_BATCH_SIZE), {
-        onConflict: "tweet_id,url",
-        ignoreDuplicates: true,
-      })
+      .upsert(batch, { onConflict: "tweet_id,url", ignoreDuplicates: true })
       .select("tweet_id");
-    const added = await queryRows("link_insert", query, result.errors);
-    result.links_extracted += added?.length ?? 0;
+    const problems: string[] = [];
+    const added = await queryRows("link_insert", query, problems);
+    if (added) {
+      result.links_extracted += added.length;
+      result.links_unsaved -= batch.length;
+    } else if (REJECTED_LINK.test(problems[0]) && batch.length > 1) {
+      const half = Math.ceil(batch.length / 2);
+      queue.push(batch.slice(0, half), batch.slice(half));
+    } else {
+      result.errors.push(...problems);
+      // Any other problem is not about one link, so more requests cannot help.
+      if (!REJECTED_LINK.test(problems[0])) return;
+    }
   }
 }
 
@@ -568,6 +594,7 @@ Deno.serve(async (req) => {
     tweets_added: 0,
     interactions_added: 0,
     links_extracted: 0,
+    links_unsaved: 0,
     embeddings_generated: 0,
     embedding_provider: "not-configured",
     errors: [],
@@ -624,6 +651,7 @@ Deno.serve(async (req) => {
       links_metadata_fetched: 0,
       links_embedded: 0,
       links_processed: result.links_extracted,
+      links_unsaved: result.links_unsaved,
       embeddings_generated: result.embeddings_generated,
       errors_count: result.errors.length,
       errors: result.errors.slice(0, 20),
