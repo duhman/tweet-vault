@@ -587,7 +587,7 @@ test("keeps links with an empty or malformed target apart", async () => {
   const { status, state } = await sync(db, feed(post("1", { entities: { urls } }), post("2")));
   assert.equal(status, 200, state.error_message);
   assert.deepEqual(db.tables.links.map((l) => l.url), urls.map((l) => l.url));
-  assert.deepEqual(db.tables.links.map((l) => l.expanded_url), [...Array(7).fill(null), "not a url"]);
+  assert.deepEqual(db.tables.links.map((l) => l.expanded_url), Array(8).fill(null));
   assert.deepEqual(bookmarks(db), ["1", "2"]);
   assert.equal((await sync(db, feed(post("1", { entities: { urls } })))).state.links_processed, 0);
 });
@@ -608,6 +608,78 @@ test("reports links without a usable url and saves the rest", async () => {
   assert.equal(state.error_message, "link_unparsed x6");
   assert.deepEqual(db.tables.links.map((l) => l.url), ["https://t.co/a"]);
   assert.deepEqual(bookmarks(db), ["1", "2", "3"]);
+});
+
+const badUrls = [
+  "not a url", "/path", "//example.com/a", "https:", "https://", "https:example.com", "https://a b.com",
+  "http//example.com", "ftp://example.com/a", "javascript:alert(1)", "mailto:a@example.com", "", " ", 5, null,
+];
+
+test("two links that share a bad target stay two links", async () => {
+  for (const expanded_url of badUrls) {
+    const urls = ["a", "b"].map((k) => ({ url: "https://t.co/" + k, expanded_url }));
+    // The row of another run with the same bad target is not a match either.
+    const db = memoryDb({
+      tweets: [{ id: 1, tweet_id: "1", content: "text", embedding: VECTOR }],
+      links: [{ id: 1, tweet_id: "1", url: "https://t.co/old", expanded_url }],
+    });
+    const { status, state } = await sync(db, feed(post("1", { entities: { urls } })));
+    assert.equal(status, 200, state.error_message);
+    assert.deepEqual(
+      db.tables.links.slice(1).map((l) => [l.url, l.expanded_url]),
+      [["https://t.co/a", null], ["https://t.co/b", null]],
+    );
+  }
+});
+
+test("a valid target beats an invalid one in either order", async () => {
+  const url = "https://t.co/a";
+  const good = { url, expanded_url: "HTTP://example.com/a?b=c#d" };
+  for (const expanded_url of badUrls) {
+    const bad = { url, expanded_url };
+    for (const [a, b] of [[good, bad], [bad, good]]) {
+      const inOneList = feed(post("1", { entities: { urls: [a, b] } }));
+      const inTwoCopies = timeline([
+        { type: "TimelinePinEntry", entry: entry(post("1", { entities: { urls: [a] } })) },
+        { type: "TimelineAddEntries", entries: [entry(post("1", { entities: { urls: [b] } })), cursor] },
+      ]);
+      for (const data of [inOneList, inTwoCopies]) {
+        const db = memoryDb();
+        assert.equal((await sync(db, data)).status, 200);
+        assert.deepEqual(db.tables.links.map((l) => [l.url, l.expanded_url]), [[url, good.expanded_url]]);
+        assert.equal(db.tables.links[0].domain, "example.com");
+      }
+    }
+  }
+});
+
+test("reports each entry of a list without any usable link", async () => {
+  const lists = [[null], [{}], [""], [[]], [{ url: "" }], [{}, null, { url: " " }], badUrls.map((url) => ({ url }))];
+  for (const urls of lists) {
+    const inNote = longPost("1");
+    inNote.legacy.entities = {};
+    inNote.note_tweet.note_tweet_results.result.entity_set.urls = urls;
+    for (const long of [inNote, post("1", { entities: { urls } })]) {
+      const db = memoryDb();
+      const { status, state } = await sync(db, feed(long, post("2")));
+      assert.equal(status, 500);
+      assert.equal(state.error_message, "link_unparsed" + (urls.length > 1 ? " x" + urls.length : ""));
+      assert.deepEqual(db.tables.links, []);
+      assert.deepEqual(bookmarks(db), ["1", "2"]);
+    }
+  }
+  assert.equal((await sync(memoryDb(), feed(post("1", { entities: { urls: [] } })))).status, 200);
+});
+
+test("reports a bad primary url and saves the rest of the list", async () => {
+  const good = ["a", "b"].map((k) => ({ url: "https://t.co/" + k, expanded_url: "https://example.com/" + k }));
+  const bad = badUrls.map((url) => ({ url, expanded_url: "https://example.com/other" }));
+  const db = memoryDb();
+  const { status, state } = await sync(db, feed(post("1", { entities: { urls: [good[0], ...bad, {}, good[1]] } })));
+  assert.equal(status, 500);
+  assert.equal(state.error_message, "link_unparsed x" + (bad.length + 1));
+  assert.deepEqual(db.tables.links.map((l) => l.url), good.map((l) => l.url));
+  assert.deepEqual(bookmarks(db), ["1"]);
 });
 
 test("reports a full text it cannot read and saves the preview", async () => {

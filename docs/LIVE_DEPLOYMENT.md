@@ -48,6 +48,8 @@ A run can reply 200 although something in the feed was not stored:
 - An item in a format that holds no recognisable post at all cannot be noticed.
 - A stored post, link or bookmark is never updated.
 
+When a run reaches the maximum of extra link requests, a good link can stay missing until a later run.
+
 A failed post, link or interaction is tried again on the next run while the bookmark is still on the first page.
 
 This describes the code in the repository. The version in the table above predates it: it stores posts and links only and ignores failed writes. Redeploy both functions to get this behaviour.

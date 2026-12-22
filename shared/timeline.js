@@ -118,10 +118,11 @@ export function firstText(...values) {
 }
 
 // The link entries of a post as X sent them, from the full text of a long post
-// and from its preview. A list in an unknown format counts as one entry.
+// and from its preview. Empty entries are kept, so that they can be reported. A
+// list in an unknown format counts as one entry.
 export function postLinks(post) {
   const note = post?.note_tweet?.note_tweet_results?.result;
   return [note?.entity_set?.urls, post?.legacy?.entities?.urls]
-    .filter((links) => !isEmptyValue(links))
+    .filter((links) => Array.isArray(links) || !isEmptyValue(links))
     .flat();
 }

@@ -202,11 +202,20 @@ async function fetchBookmarks(
   });
 }
 
+// The value when it is an absolute http or https URL. Anything else counts as
+// absent.
+function httpUrl(value: unknown): string | undefined {
+  const url = firstText(value);
+  return url && /^https?:\/\/\S+$/i.test(url) && URL.canParse(url)
+    ? url
+    : undefined;
+}
+
 // The links of all copies of a post. A link without a usable url is reported.
 function readLinks(posts: any[], errors: string[]): Link[] {
   const links = new Map<string, Link>();
   for (const link of posts.flatMap(postLinks)) {
-    const url = firstText(link?.url);
+    const url = httpUrl(link?.url);
     if (!url) {
       errors.push("link_unparsed");
       continue;
@@ -214,7 +223,7 @@ function readLinks(posts: any[], errors: string[]): Link[] {
     const known = links.get(url);
     links.set(url, {
       url,
-      expanded_url: known?.expanded_url ?? firstText(link.expanded_url),
+      expanded_url: known?.expanded_url ?? httpUrl(link.expanded_url),
       display_url: known?.display_url ?? firstText(link.display_url),
     });
   }
@@ -439,7 +448,8 @@ async function saveLinks(
   // or its target.
   const linkKeys = (link: any): string[] =>
     [link.url, link.expanded_url]
-      .filter((url) => firstText(url))
+      .map(httpUrl)
+      .filter(Boolean)
       .map((url) => `${link.tweet_id} ${url}`);
   const lookup = await storedRows(
     tweets.filter((tweet) => tweet.links.length).map((tweet) => tweet.tweet_id),
