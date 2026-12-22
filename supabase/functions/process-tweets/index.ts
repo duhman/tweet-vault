@@ -2,19 +2,14 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.0";
 import {
-  EMBEDDING_DIMENSIONS,
-  EMBEDDING_PROVIDER_GEMINI,
-  DEFAULT_MAX_INPUT_CHARS,
   DEFAULT_METADATA_RETRY_COOLDOWN_HOURS,
-  GEMINI_EMBEDDING_MODEL,
-  clampEmbeddingInput,
   createLinkEmbeddingText,
   createTweetEmbeddingText,
   fetchLinkMetadataWithStrategy,
   getEmbeddingProviderConfig,
   getEmbeddingProviderMetadata,
   isLinkReadyForEmbedding,
-  requestOpenAICompatibleEmbeddings,
+  requestEmbedding,
   selectLinksForMetadataProcessing,
 } from "../../../shared/processing.js";
 
@@ -26,6 +21,8 @@ const corsHeaders = {
 
 const SCHEMA = Deno.env.get("SUPABASE_SCHEMA") || "tweet_vault";
 
+// Goes to sync_state and the HTTP reply. Holds database error codes and the
+// fixed messages of requestEmbedding, never database or provider text.
 interface ProcessResult {
   tweets_embedded: number;
   links_metadata_fetched: number;
@@ -54,44 +51,6 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 3): Promise<T> {
   }
 
   throw lastError;
-}
-
-async function generateEmbedding(
-  text: string,
-  embeddingConfig: ReturnType<typeof getEmbeddingProviderConfig>,
-): Promise<number[]> {
-  const input = clampEmbeddingInput(text, DEFAULT_MAX_INPUT_CHARS);
-  if (embeddingConfig.name === EMBEDDING_PROVIDER_GEMINI) {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_EMBEDDING_MODEL}:embedContent?key=${embeddingConfig.apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          content: { parts: [{ text: input }] },
-          outputDimensionality: EMBEDDING_DIMENSIONS,
-        }),
-      },
-    );
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Gemini embedding API error: ${error}`);
-    }
-
-    const data = await response.json();
-    const embedding = data.embedding?.values ?? [];
-    if (embedding.length !== EMBEDDING_DIMENSIONS) {
-      throw new Error(`Unexpected embedding dim ${embedding.length}`);
-    }
-    return embedding;
-  }
-
-  const [embedding] = await requestOpenAICompatibleEmbeddings(
-    input,
-    embeddingConfig,
-  );
-  return embedding;
 }
 
 Deno.serve(async (req) => {
@@ -154,12 +113,12 @@ Deno.serve(async (req) => {
       .limit(20);
 
     if (tweetsError) {
-      result.errors.push(`Failed to fetch tweets: ${tweetsError.message}`);
+      result.errors.push(`Failed to fetch tweets: ${tweetsError.code || "unknown"}`);
     } else {
       for (const tweet of tweetsToEmbed ?? []) {
         try {
           const text = createTweetEmbeddingText(tweet);
-          const embedding = await withRetry(() => generateEmbedding(text, embeddingConfig));
+          const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
 
           const { error: updateError } = await supabase
             .from("tweets")
@@ -168,7 +127,7 @@ Deno.serve(async (req) => {
 
           if (updateError) {
             result.errors.push(
-              `Failed to update tweet ${tweet.tweet_id}: ${updateError.message}`,
+              `Failed to update tweet ${tweet.tweet_id}: ${updateError.code || "unknown"}`,
             );
           } else {
             result.tweets_embedded += 1;
@@ -188,7 +147,7 @@ Deno.serve(async (req) => {
       .limit(80);
 
     if (linksError) {
-      result.errors.push(`Failed to fetch links: ${linksError.message}`);
+      result.errors.push(`Failed to fetch links: ${linksError.code || "unknown"}`);
     } else {
       const linksToFetch = selectLinksForMetadataProcessing(
         linkCandidates ?? [],
@@ -230,7 +189,7 @@ Deno.serve(async (req) => {
 
         if (updateError) {
           result.errors.push(
-            `Failed to update link ${link.id}: ${updateError.message}`,
+            `Failed to update link ${link.id}: ${updateError.code || "unknown"}`,
           );
         } else if (metadata.ok) {
           result.links_metadata_fetched += 1;
@@ -245,13 +204,13 @@ Deno.serve(async (req) => {
 
     if (embedLinksError) {
       result.errors.push(
-        `Failed to fetch links for embedding: ${embedLinksError.message}`,
+        `Failed to fetch links for embedding: ${embedLinksError.code || "unknown"}`,
       );
     } else {
       for (const link of (linkEmbeddingCandidates ?? []).filter(isLinkReadyForEmbedding).slice(0, 10)) {
         try {
           const text = createLinkEmbeddingText(link);
-          const embedding = await withRetry(() => generateEmbedding(text, embeddingConfig));
+          const embedding = await withRetry(() => requestEmbedding(text, embeddingConfig));
 
           const { error: updateError } = await supabase
             .from("links")
@@ -260,7 +219,7 @@ Deno.serve(async (req) => {
 
           if (updateError) {
             result.errors.push(
-              `Failed to update link embedding ${link.id}: ${updateError.message}`,
+              `Failed to update link embedding ${link.id}: ${updateError.code || "unknown"}`,
             );
           } else {
             result.links_embedded += 1;

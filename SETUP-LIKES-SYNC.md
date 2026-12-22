@@ -27,7 +27,7 @@ supabase functions deploy process-tweets --project-ref <project-ref>
 supabase functions deploy sync-likes --project-ref <project-ref>
 ```
 
-`tweet-vault-sync` is the scheduled acquisition function. `process-tweets` drains metadata and embedding backlog. `sync-likes` is a legacy compatibility endpoint writing into canonical tables; prefer `bun run sync --likes-only` for normal local operation.
+`tweet-vault-sync` is the scheduled acquisition function for bookmarks. It does not read likes. `process-tweets` drains metadata and embedding backlog. `sync-likes` is a legacy compatibility endpoint writing into canonical tables; prefer `bun run sync --likes-only` for normal local operation.
 
 ## 3. Run sync locally
 

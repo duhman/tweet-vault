@@ -6,6 +6,7 @@ import {
   isLinkReadyForEmbedding,
   selectLinksForMetadataProcessing,
 } from "../../shared/processing.js";
+import { isEmptyValue } from "../../shared/timeline.js";
 
 export type InteractionType = "bookmark" | "like";
 
@@ -90,15 +91,6 @@ function chunk<T>(items: T[], size: number): T[][] {
     result.push(items.slice(i, i + size));
   }
   return result;
-}
-
-// True for null, "" and containers that hold nothing else. 0 and false are values.
-export function isEmptyValue(value: unknown): boolean {
-  return (
-    value == null ||
-    value === "" ||
-    (typeof value === "object" && Object.values(value).every(isEmptyValue))
-  );
 }
 
 // `next` wins wherever it has a value. Its gaps keep the value from `base`.

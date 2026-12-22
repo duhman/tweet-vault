@@ -31,6 +31,6 @@ bun run health
 4. Apply cron schedules from `supabase/templates/tweet-vault-cron.sql` using private project credentials; do not commit the rendered SQL.
 5. Confirm acquisition cron invokes `.../functions/v1/tweet-vault-sync`.
 6. Confirm enrichment cron invokes `.../functions/v1/process-tweets`.
-7. Confirm `sync_state.metadata.function_name` is `tweet-vault-sync` or `process-tweets` after each run.
+7. Confirm `sync_state.metadata.function_name` is `tweet-vault-sync` or `process-tweets` after each run, and that `error_message` is null on the `tweet-vault-sync` row.
 8. Confirm pending `tweets.embedding` and `links.title` / `links.embedding` rows decrease after enrichment runs.
 9. Confirm no broad `anon` / `authenticated` grants remain on `tweet_vault` tables, sequences, or functions.

@@ -20,7 +20,7 @@ import {
 } from "@steipete/bird";
 import { createRuntimeQueryIdStore } from "@steipete/bird/dist/lib/runtime-query-ids.js";
 import {
-  extractCursorFromInstructions, unwrapTweetResult,
+  extractCursorFromInstructions,
 } from "@steipete/bird/dist/lib/twitter-client-utils.js";
 import {
   accountKey, collectUntilOverlap, CoverageGap, DEFAULT_PAGES, loadContinuity,
@@ -34,13 +34,15 @@ import {
 import { processAllEmbeddings } from "../src/process/embeddings.js";
 import { getEmbeddingProvider } from "../shared/embedding-provider.js";
 import {
-  isEmptyValue,
   mergePresent,
   recordSync,
   upsertTweetInteractions,
   type InteractionType,
 } from "../src/utils/supabase.js";
 import { getEmbeddingProviderMetadata } from "../shared/processing.js";
+import {
+  feedItems, isEmptyValue, isOtherItem, isUnavailable, strayItems, unwrapPost, updateItems,
+} from "../shared/timeline.js";
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   RETRYABLE_STATUS_CODES,
@@ -823,41 +825,6 @@ function feedInstructions(payload: any, kind: InteractionType): any {
     : payload?.data?.user?.result?.timeline?.timeline?.instructions;
 }
 
-// The feed items in one entry content or module item. A part with content in
-// another position is returned whole, so it is not missed.
-function partItems(part: any): any[] {
-  const items = [part, part?.item, part?.content].map(slot => slot?.itemContent).filter(Boolean);
-  const structural = isEmptyValue(part) || part.cursorType || Array.isArray(part.items);
-  return items.length || structural ? items : [part];
-}
-
-function entryItems(entry: any): any[] {
-  return [entry?.content, ...(entry?.content?.items ?? [])].flatMap(partItems);
-}
-
-// Every position where Bird looks for a post in a timeline response.
-function feedItems(instructions: any): any[] {
-  if (!Array.isArray(instructions)) return [];
-  return instructions.flatMap(instruction => (instruction.entries ?? []).flatMap(entryItems));
-}
-
-// Items that Bird never reads: a replaced or pinned entry, items added to a
-// module, and a post result anywhere else in any instruction.
-function unreadItems(instructions: any[]): any[] {
-  const unread = instructions.flatMap(instruction => [
-    ...entryItems(instruction.entry),
-    ...(instruction.moduleItems ?? []).flatMap(partItems),
-  ]);
-  const seen = new Set([...feedItems(instructions), ...unread]);
-  const visit = (node: any): void => {
-    if (typeof node !== "object" || node === null || seen.has(node)) return;
-    if ("tweet_results" in node) unread.push(node);
-    else Object.values(node).forEach(visit);
-  };
-  visit(instructions);
-  return unread;
-}
-
 function observePage(response: Response, key: string) {
   const page = observedPage.getStore();
   if (!page || key !== page.key) return;
@@ -866,13 +833,12 @@ function observePage(response: Response, key: string) {
     configurable: true,
     value: async () => {
       page.payload = await read();
-      // X wraps a post with limited actions (such as restricted replies) in
-      // TweetWithVisibilityResults, with the ID on the inner post. Bird skips
-      // results without a top-level ID, so unwrap in place before it maps them.
+      // Bird skips results without a top-level ID, such as a post wrapped in
+      // TweetWithVisibilityResults, so unwrap in place before it maps them.
       // This keeps feed order, which the overlap check depends on.
       for (const item of feedItems(feedInstructions(page.payload, page.kind))) {
-        if (!isEmptyValue(item.tweet_results?.result?.tweet)) {
-          item.tweet_results.result = unwrapTweetResult(item.tweet_results.result);
+        if (item.tweet_results?.result) {
+          item.tweet_results.result = unwrapPost(item.tweet_results.result);
         }
       }
       return page.payload;
@@ -887,22 +853,6 @@ export class UnparsedItems extends CoverageGap {
   constructor(readonly reasons: string[], readonly page?: TimelineFetchResult) {
     super("Unparsed feed item");
   }
-}
-
-const UNAVAILABLE_TYPES = new Set(["TweetTombstone", "TweetUnavailable"]);
-// Feed items that are not posts.
-const OTHER_ITEM_TYPES = new Set([
-  "TimelineTimelineCursor", "TimelineMessagePrompt", "TimelineLabel", "TimelineUser", "TimelineTrend",
-]);
-
-// Only a result that is known to hold no post is unavailable. Everything
-// else that is populated must be mapped or reported as unparsed.
-function isUnavailable(item: any): boolean {
-  if (!("tweet_results" in item)) return item.__typename === "TimelineTombstone";
-  const { result, ...rest } = item.tweet_results ?? {};
-  if (!isEmptyValue(rest)) return false;
-  return isEmptyValue(result) ||
-    (UNAVAILABLE_TYPES.has(result.__typename) && !result.rest_id && !result.legacy);
 }
 
 function unparsedReason(result: any): string {
@@ -929,9 +879,8 @@ export async function fetchContinuousPage(
   const mapped = new Set(page.tweets.map(t => t.id));
   const reasons: string[] = [];
   let unavailable = 0;
-  const isOther = (item: any) => !("tweet_results" in item) && OTHER_ITEM_TYPES.has(item.__typename);
   for (const item of feedItems(instructions)) {
-    if (isOther(item)) continue;
+    if (isOtherItem(item)) continue;
     const result = item.tweet_results?.result;
     if (isUnavailable(item)) {
       unavailable++;
@@ -939,8 +888,9 @@ export async function fetchContinuousPage(
       reasons.push(unparsedReason(result));
     }
   }
-  for (const item of unreadItems(instructions)) {
-    if (isOther(item)) continue;
+  // Bird reads the entry lists only.
+  for (const item of [...updateItems(instructions), ...strayItems(instructions)]) {
+    if (isOtherItem(item)) continue;
     if (isUnavailable(item)) unavailable++;
     else reasons.push("unread_position");
   }
