@@ -91,27 +91,37 @@ export function unwrapPost(result) {
   return isEmptyValue(result?.tweet) ? result : result.tweet;
 }
 
-// The full text of a long post. `legacy.full_text` holds only its preview.
-// Reads the same positions as Bird does for the local sync.
-export function postText(post) {
+// The full text of a long post, from the positions that Bird reads for the
+// local sync.
+export function noteText(post) {
   const note = post?.note_tweet?.note_tweet_results?.result;
-  return [
+  return firstText(
     note?.text,
     note?.richtext?.text,
     note?.rich_text?.text,
     note?.content?.text,
     note?.content?.richtext?.text,
     note?.content?.rich_text?.text,
-    post?.legacy?.full_text,
-  ]
-    .map((text) => (typeof text === "string" ? text.trim() : ""))
+  );
+}
+
+// `legacy.full_text` holds only a preview of a long post.
+export function postText(post) {
+  return noteText(post) ?? firstText(post?.legacy?.full_text);
+}
+
+// The first value that is a string with content, trimmed.
+export function firstText(...values) {
+  return values
+    .map((value) => (typeof value === "string" ? value.trim() : ""))
     .find(Boolean);
 }
 
-// The links of a post, from the full text of a long post and from its preview.
-export function postUrls(post) {
+// The link entries of a post as X sent them, from the full text of a long post
+// and from its preview. A list in an unknown format counts as one entry.
+export function postLinks(post) {
   const note = post?.note_tweet?.note_tweet_results?.result;
   return [note?.entity_set?.urls, post?.legacy?.entities?.urls]
-    .flatMap((urls) => (Array.isArray(urls) ? urls : []))
-    .filter((link) => typeof link?.url === "string" && link.url);
+    .filter((links) => !isEmptyValue(links))
+    .flat();
 }

@@ -55,6 +55,21 @@ export function memoryDb(tables: Record<string, Row[]> = {}) {
     return { data: [added], error: null };
   }
 
+  // One statement: when a row is rejected, none is written.
+  function writeAll(table: string, rows: Row[], ignoreDuplicates?: boolean) {
+    const before = structuredClone(db.tables[table]);
+    const data: Row[] = [];
+    for (const row of rows) {
+      const result = write(table, "upsert", row, ignoreDuplicates);
+      if (result.error) {
+        db.tables[table].splice(0, Infinity, ...before);
+        return result;
+      }
+      data.push(...result.data!);
+    }
+    return { data, error: null };
+  }
+
   function query(table: string) {
     const filters: Array<(row: Row) => boolean> = [];
     let run = (): { data: any; error: DbError | null } => ({ data: found(), error: null });
@@ -102,8 +117,8 @@ export function memoryDb(tables: Record<string, Row[]> = {}) {
           : { data: null, error: error ?? { code: "PGRST116", message: "not one row" } };
       },
       insert: (row: Row) => writer(() => write(table, "insert", row)),
-      upsert: (row: Row, options: { ignoreDuplicates?: boolean } = {}) =>
-        writer(() => write(table, "upsert", row, options.ignoreDuplicates)),
+      upsert: (rows: Row | Row[], options: { ignoreDuplicates?: boolean } = {}) =>
+        writer(() => writeAll(table, [rows].flat(), options.ignoreDuplicates)),
       update: (values: Row) =>
         writer(() => {
           const error = db.fail(table, "update", values);

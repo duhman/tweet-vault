@@ -20,6 +20,7 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.4";
 import {
+  databaseFetch,
   queryRows,
   recordRun,
   saveTweetEmbedding,
@@ -35,10 +36,13 @@ import {
 } from "../../../shared/processing.js";
 import {
   feedItems,
+  firstText,
+  isEmptyValue,
   isOtherItem,
   isUnavailable,
+  noteText,
+  postLinks,
   postText,
-  postUrls,
   strayItems,
   unwrapPost,
   updateItems,
@@ -50,6 +54,12 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type",
 };
 
+interface Link {
+  url: string;
+  expanded_url?: string;
+  display_url?: string;
+}
+
 interface ParsedTweet {
   tweet_id: string;
   author_username: string;
@@ -59,7 +69,7 @@ interface ParsedTweet {
   created_at?: string;
   metrics: Record<string, number>;
   raw_data: unknown;
-  links: Array<{ url: string; expanded_url?: string; display_url?: string }>;
+  links: Link[];
 }
 
 interface SyncResult {
@@ -79,6 +89,9 @@ const X_TIMEOUT_MS = 30_000;
 // it. process-tweets picks up what is left.
 const EMBEDDING_BUDGET_MS = 60_000;
 const LOOKUP_CHUNK_SIZE = 100;
+// Smaller, because a reply holds at most 1000 rows and a post can have many links.
+const LINK_LOOKUP_CHUNK_SIZE = 20;
+const LINK_BATCH_SIZE = 100;
 
 // The message is a fixed label that is safe to log and store.
 class SyncError extends Error {}
@@ -182,40 +195,78 @@ async function fetchBookmarks(
   });
 }
 
-// Parse a post into database format
-function parseTweet(tweet: any): ParsedTweet | null {
-  try {
-    const user = tweet.core?.user_results?.result;
-    const legacy = tweet.legacy ?? {};
-    const content = postText(tweet);
-    const username = user?.legacy?.screen_name || user?.core?.screen_name;
-    if (!/^\d{1,24}$/.test(tweet.rest_id) || !username || !content) {
-      return null;
+// The links of all copies of a post. A link without a usable url is reported.
+function readLinks(posts: any[], errors: string[]): Link[] {
+  const links = new Map<string, Link>();
+  for (const link of posts.flatMap(postLinks)) {
+    const url = firstText(link?.url);
+    if (!url) {
+      errors.push("link_unparsed");
+      continue;
     }
-
-    return {
-      tweet_id: tweet.rest_id,
-      author_username: username,
-      author_name: user.legacy?.name || user.core?.name || undefined,
-      author_profile_image:
-        user.legacy?.profile_image_url_https ||
-        user.avatar?.image_url ||
-        undefined,
-      content,
-      created_at: legacy.created_at
-        ? new Date(legacy.created_at).toISOString()
-        : undefined,
-      metrics: {
-        likes: legacy.favorite_count ?? 0,
-        retweets: legacy.retweet_count ?? 0,
-        replies: legacy.reply_count ?? 0,
-      },
-      raw_data: tweet,
-      links: postUrls(tweet),
-    };
-  } catch {
-    return null;
+    const known = links.get(url);
+    links.set(url, {
+      url,
+      expanded_url: known?.expanded_url ?? firstText(link.expanded_url),
+      display_url: known?.display_url ?? firstText(link.display_url),
+    });
   }
+  return [...links.values()];
+}
+
+// Parse a post into database format. A response can hold several copies of one
+// post, for example as a pinned entry. Each field comes from the first copy
+// that has it, and the text from the longest, where a full text beats a preview.
+function parseTweet(
+  id: string,
+  posts: any[],
+  errors: string[],
+): ParsedTweet | null {
+  const first = <T>(read: (post: any, user: any) => T | undefined) =>
+    posts
+      .map((post) => read(post, post.core?.user_results?.result))
+      .find((value) => value !== undefined);
+  const longest = (texts: Array<string | undefined>) =>
+    texts
+      .filter((text) => text !== undefined)
+      .sort((a, b) => b.length - a.length)[0];
+  const count = (name: string) =>
+    first(({ legacy }) =>
+      typeof legacy?.[name] === "number" ? legacy[name] : undefined,
+    ) ?? 0;
+
+  const note = longest(posts.map(noteText));
+  const content = note ?? longest(posts.map(postText));
+  const username = first((_, user) =>
+    firstText(user?.legacy?.screen_name, user?.core?.screen_name),
+  );
+  if (!username || !content) return null;
+  if (!note && posts.some((post) => !isEmptyValue(post.note_tweet))) {
+    errors.push("full_text_unparsed");
+  }
+
+  return {
+    tweet_id: id,
+    author_username: username,
+    author_name: first((_, user) =>
+      firstText(user?.legacy?.name, user?.core?.name),
+    ),
+    author_profile_image: first((_, user) =>
+      firstText(user?.legacy?.profile_image_url_https, user?.avatar?.image_url),
+    ),
+    content,
+    created_at: first(({ legacy }) => {
+      const time = Date.parse(legacy?.created_at);
+      return Number.isNaN(time) ? undefined : new Date(time).toISOString();
+    }),
+    metrics: {
+      likes: count("favorite_count"),
+      retweets: count("retweet_count"),
+      replies: count("reply_count"),
+    },
+    raw_data: posts.find((post) => postText(post) === content),
+    links: readLinks(posts, errors),
+  };
 }
 
 // Reads the posts from every timeline instruction and counts the rest.
@@ -226,9 +277,13 @@ function readBookmarks(data: any, result: SyncResult): ParsedTweet[] {
     result.errors.push("timeline_not_recognised");
     return [];
   }
-  if (data.errors?.length) result.errors.push("timeline_partial");
+  if (!isEmptyValue(data.errors)) result.errors.push("timeline_partial");
 
-  const tweets = new Map<string, ParsedTweet>();
+  const copies = new Map<string, any[]>();
+  const unparsed = () => {
+    result.tweets_unparsed++;
+    result.errors.push("post_unparsed");
+  };
   const read = (item: any, known: boolean) => {
     if (isOtherItem(item)) return;
     if (isUnavailable(item)) {
@@ -237,14 +292,12 @@ function readBookmarks(data: any, result: SyncResult): ParsedTweet[] {
     }
     result.tweets_fetched++;
     // A post in an unknown position may not be a bookmark, so do not store it.
-    const tweet = known
-      ? parseTweet(unwrapPost(item.tweet_results?.result))
-      : null;
-    if (tweet) {
-      tweets.set(tweet.tweet_id, tweet);
+    const post = known ? unwrapPost(item.tweet_results?.result) : null;
+    const id = post?.rest_id;
+    if (typeof id === "string" && /^\d{1,24}$/.test(id)) {
+      copies.set(id, [...(copies.get(id) ?? []), post]);
     } else {
-      result.tweets_unparsed++;
-      result.errors.push("post_unparsed");
+      unparsed();
     }
   };
   try {
@@ -256,7 +309,13 @@ function readBookmarks(data: any, result: SyncResult): ParsedTweet[] {
   }
   // The account has bookmarks, so a timeline without any post is a failure.
   if (result.tweets_fetched === 0) result.errors.push("timeline_empty");
-  return [...tweets.values()];
+  const tweets: ParsedTweet[] = [];
+  for (const [id, posts] of copies) {
+    const tweet = parseTweet(id, posts, result.errors);
+    if (tweet) tweets.push(tweet);
+    else unparsed();
+  }
+  return tweets;
 }
 
 // "post_unparsed x2, tweet_insert_23505"
@@ -274,10 +333,11 @@ function summarizeErrors(errors: string[]): string | null {
 async function storedRows(
   tweetIds: string[],
   query: (ids: string[]) => PromiseLike<unknown>,
+  size = LOOKUP_CHUNK_SIZE,
 ): Promise<any[]> {
   const stored: any[] = [];
-  for (let i = 0; i < tweetIds.length; i += LOOKUP_CHUNK_SIZE) {
-    const chunk = tweetIds.slice(i, i + LOOKUP_CHUNK_SIZE);
+  for (let i = 0; i < tweetIds.length; i += size) {
+    const chunk = tweetIds.slice(i, i + size);
     stored.push(...((await queryRows("lookup", query(chunk), [])) ?? []));
   }
   return stored;
@@ -307,26 +367,9 @@ async function saveBookmarks(
       )
     ).map((row) => row.tweet_id),
   );
-  // As in the local sync, a link is stored when a row of the post has its url
-  // or its target.
-  const linkKeys = (link: any): string[] => [
-    `${link.tweet_id} ${link.url}`,
-    `${link.tweet_id} ${link.expanded_url ?? link.url}`,
-  ];
-  const storedLinks = new Set(
-    (
-      await storedRows(ids, (chunk) =>
-        supabase
-          .from("links")
-          .select("tweet_id, url, expanded_url")
-          .in("tweet_id", chunk),
-      )
-    ).flatMap(linkKeys),
-  );
-
   // Inserts the row unless one exists, and returns the number of rows added,
-  // or null when the write failed. Rows are written one by one, so that a
-  // rejected row does not take the others with it.
+  // or null when the write failed. Posts and bookmarks are written one by one,
+  // so that a rejected row does not take the others with it.
   const insertMissing = async (
     step: string,
     table: string,
@@ -340,7 +383,9 @@ async function saveBookmarks(
     return (await queryRows(step, query, result.errors))?.length ?? null;
   };
 
-  for (const { links, ...tweet } of tweets) {
+  const saved: ParsedTweet[] = [];
+  for (const parsed of tweets) {
+    const { links: _, ...tweet } = parsed;
     if (!storedTweets.has(tweet.tweet_id)) {
       const added = await insertMissing("tweet_insert", "tweets", "tweet_id", {
         ...tweet,
@@ -350,6 +395,7 @@ async function saveBookmarks(
       if (added === null) continue;
       result.tweets_added += added;
     }
+    saved.push(parsed);
 
     if (!storedBookmarks.has(tweet.tweet_id)) {
       // Same columns as the local sync. The source differs on purpose: the
@@ -370,19 +416,65 @@ async function saveBookmarks(
       );
       result.interactions_added += added ?? 0;
     }
+  }
+  await saveLinks(supabase, saved, result);
+}
 
-    // Also for a stored post, whose links an earlier run may have missed.
+// Adds the missing links of all posts, also of stored ones, whose links an
+// earlier run may have missed. Runs after the bookmarks, so that links cannot
+// hold them back. A rejected link holds back its batch, but not the others.
+async function saveLinks(
+  supabase: any,
+  tweets: ParsedTweet[],
+  result: SyncResult,
+): Promise<void> {
+  // As in the local sync, a link is stored when a row of the post has its url
+  // or its target.
+  const linkKeys = (link: any): string[] =>
+    [link.url, link.expanded_url]
+      .filter((url) => firstText(url))
+      .map((url) => `${link.tweet_id} ${url}`);
+  const lookup = await storedRows(
+    tweets.filter((tweet) => tweet.links.length).map((tweet) => tweet.tweet_id),
+    (chunk) =>
+      supabase
+        .from("links")
+        .select("tweet_id, url, expanded_url")
+        .in("tweet_id", chunk),
+    LINK_LOOKUP_CHUNK_SIZE,
+  );
+  const known = new Set(lookup.flatMap(linkKeys));
+
+  const missing: Array<Record<string, unknown>> = [];
+  for (const { tweet_id, links } of tweets) {
     for (const { url, expanded_url, display_url } of links) {
       const domain = extractDomain(expanded_url ?? url);
-      if (shouldSkipLinkDomain(domain)) continue;
-      const link = { tweet_id: tweet.tweet_id, url, expanded_url, display_url, domain };
+      // A short link without a target can lead anywhere, so it is kept.
+      if (domain !== "t.co" && shouldSkipLinkDomain(domain)) continue;
+      const link = {
+        tweet_id,
+        url,
+        expanded_url: expanded_url ?? null,
+        display_url: display_url ?? null,
+        domain,
+      };
       const keys = linkKeys(link);
-      if (keys.some((key) => storedLinks.has(key))) continue;
-      const added = await insertMissing("link_insert", "links", "tweet_id,url", link);
-      if (added === null) continue;
-      result.links_extracted += added;
-      for (const key of keys) storedLinks.add(key);
+      if (keys.some((key) => known.has(key))) continue;
+      for (const key of keys) known.add(key);
+      missing.push(link);
     }
+  }
+
+  for (let i = 0; i < missing.length; i += LINK_BATCH_SIZE) {
+    const query = supabase
+      .from("links")
+      .upsert(missing.slice(i, i + LINK_BATCH_SIZE), {
+        onConflict: "tweet_id,url",
+        ignoreDuplicates: true,
+      })
+      .select("tweet_id");
+    const added = await queryRows("link_insert", query, result.errors);
+    result.links_extracted += added?.length ?? 0;
   }
 }
 
@@ -467,6 +559,7 @@ Deno.serve(async (req) => {
 
   const supabase = createClient(supabaseUrl, supabaseKey, {
     db: { schema: "tweet_vault" },
+    global: { fetch: databaseFetch },
   });
   const result: SyncResult = {
     tweets_fetched: 0,

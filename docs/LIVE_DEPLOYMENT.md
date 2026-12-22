@@ -25,11 +25,11 @@ processing paths.
 | `tweet-vault-sync` | ACTIVE | 10               |
 | `process-tweets`   | ACTIVE | 7                |
 
-`tweet-vault-sync` is the acquisition function and a backup for the local sync. It reads one page of the newest X bookmarks (100 by default) and adds what is missing: the post, its links, and one `bookmark` row in `tweet_interactions`. Links and bookmark rows are also added for posts that were already stored. A long post is stored and embedded with its full text. It never changes a stored post, link or interaction, apart from filling in missing post embeddings (20 per run by default). It does not read likes, and it does not follow older pages.
+`tweet-vault-sync` is the acquisition function and a backup for the local sync. It reads one page of the newest X bookmarks (100 by default) and adds what is missing: the post, its links, and one `bookmark` row in `tweet_interactions`. Links and bookmark rows are also added for posts that were already stored. A long post is stored with its full text. Its embedding uses at most the first 8,000 UTF-16 code units of the text and author line together. Posts and bookmarks are saved first, then links in batches of up to 100. A rejected link holds back its batch, but not the other batches. It never changes a stored post, link or interaction, apart from filling in missing post embeddings (20 per run by default). It does not read likes, and it does not follow older pages.
 
 Its interactions carry `source = 'tweet-vault-sync/bookmarks'`. The local sync keeps its own checkpoints, so these rows do not make it stop early. When the local sync later reads the same bookmark, a regular run sets the source to `bird/bookmarks`.
 
-Each run writes one `sync_state` row, also when X refuses the request. `error_message` is null only when everything was saved. Otherwise it lists fixed labels such as `post_unparsed x2`, `tweet_insert_57014`, `interaction_insert_unconfirmed` (the database reported success but returned no rows), `timeline_not_recognised` or `x_http_403`, and the HTTP reply is 500. Labels never contain provider replies, database messages or credentials. `metadata` holds the counts (`fetched_count`, `unparsed_count`, `unavailable_count`, `tweets_added`, `interactions_added`, `errors_count`). pg_cron only reports that the request was sent, so check `sync_state`:
+Each run writes one `sync_state` row, also when X refuses the request. `error_message` is null only when everything was saved. Otherwise it lists fixed labels such as `post_unparsed x2`, `tweet_insert_57014`, `interaction_insert_HTTP404` (the database request failed with that status), `link_unparsed`, `timeline_not_recognised` or `x_http_403`, and the HTTP reply is 500. Labels never contain provider replies, database messages or credentials. `metadata` holds the counts (`fetched_count`, `unparsed_count`, `unavailable_count`, `tweets_added`, `interactions_added`, `errors_count`). pg_cron only reports that the request was sent, so check `sync_state`:
 
 ```sql
 select last_sync_at, error_message, metadata
@@ -38,6 +38,15 @@ where metadata->>'function_name' = 'tweet-vault-sync'
 order by id desc
 limit 1;
 ```
+
+A run can reply 200 although something in the feed was not stored:
+
+- Bookmarks older than the first page are not read.
+- Posts that X marks as unavailable or sends empty only raise `unavailable_count`.
+- Links to X itself (`x.com`, `twitter.com`, `pic.twitter.com`, `pbs.twimg.com`) are skipped, and so is a second link of a post with the same target.
+- Links outside the post's link lists, such as those in media, cards or articles, are not read.
+- An item in a format that holds no recognisable post at all cannot be noticed.
+- A stored post, link or bookmark is never updated.
 
 A failed post, link or interaction is tried again on the next run while the bookmark is still on the first page.
 

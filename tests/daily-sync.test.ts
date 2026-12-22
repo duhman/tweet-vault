@@ -127,6 +127,24 @@ test("a rerun adds nothing and leaves stored rows as they are", async () => {
     assert.deepEqual(db.tables[table], before[table], table);
 });
 
+// Passes on main too, which writes no bookmark and so cannot overwrite one.
+test("keeps the post and bookmark another run stores after the lookup", async () => {
+  const db = memoryDb();
+  db.fail = (table, op) => {
+    if (table === "tweets" && op !== "update" && !db.tables.tweets.length) {
+      db.tables.tweets.push({ id: 1, tweet_id: "1", content: "other run", embedding: VECTOR });
+      db.tables.tweet_interactions.push({ tweet_id: "1", interaction_type: "bookmark", source: "bird/bookmarks" });
+    }
+    return null;
+  };
+  const { status } = await sync(db, feed(post("1")));
+  assert.equal(status, 200);
+  assert.equal(db.tables.tweets[0].content, "other run");
+  assert.deepEqual(db.tables.tweet_interactions, [
+    { tweet_id: "1", interaction_type: "bookmark", source: "bird/bookmarks" },
+  ]);
+});
+
 test("adds the bookmark when another run stores the post after the lookup", async () => {
   const db = memoryDb();
   db.fail = (table, op) => {
@@ -247,9 +265,11 @@ for (const [name, x, label] of failures) {
 
 test("saves the posts of a partial response and reports it", async () => {
   const db = memoryDb();
-  const { state } = await sync(db, { ...feed(post("1")), errors: [{ message: "SECRET" }] });
-  assert.deepEqual(bookmarks(db), ["1"]);
-  assert.equal(state.error_message, "timeline_partial");
+  for (const errors of [[{ message: "SECRET" }], { message: "SECRET" }]) {
+    const { state } = await sync(db, { ...feed(post("1")), errors });
+    assert.deepEqual(bookmarks(db), ["1"]);
+    assert.equal(state.error_message, "timeline_partial");
+  }
 });
 
 test("records missing X credentials", async () => {
@@ -318,23 +338,33 @@ test("process-tweets does not repeat a wrong provider setting", async () => {
 // The next tests send the requests of the pinned Supabase client to a stub, as
 // that client reports an empty 404 as success.
 type Answer = (table: string, method: string, url: URL, body: any) => Response | undefined;
-async function overHttp(name: string, answer: Answer) {
+async function overHttp(name: string, answer: Answer, x: unknown = feed(post("1")), body = {}) {
   const requests: Array<{ table: string; method: string; url: URL; body: any }> = [];
   const result = await runFunction(name, {
     env: ENV,
+    body,
     fetch: (url, init) => {
-      if (url.hostname === "x.com") return Response.json(feed(post("1")));
+      if (url.hostname === "x.com") return Response.json(x);
       if (url.hostname !== "db.invalid") return embedded();
       const table = url.pathname.split("/").pop()!;
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      assert.ok(init?.signal, "a database request has no time limit");
       requests.push({ table, method, url, body });
       return answer(table, method, url, body) ?? Response.json(method === "GET" ? [] : [{ id: 1, tweet_id: "1" }]);
     },
   });
   return { ...result, requests };
 }
-const empty404 = () => new Response(null, { status: 404 });
+const lost: Array<[string, string, () => Response]> = [
+  ["an empty 404", "HTTP404", () => new Response(null, { status: 404 })],
+  ["a 404 with an empty list", "HTTP404", () => Response.json([], { status: 404 })],
+  ["a 404 with rows", "HTTP404", () => Response.json([{ code: "SECRET" }], { status: 404 })],
+  ["a 404 page", "HTTP404", () => new Response("SECRET", { status: 404 })],
+  ["a database error", "57014", () => Response.json({ code: "57014", message: "SECRET" }, { status: 500 })],
+  ["an unknown code", "HTTP502", () => Response.json({ code: "SECRET" }, { status: 502 })],
+  ["a 204", "unconfirmed", () => new Response(null, { status: 204 })],
+];
 
 test("a run through the pinned client records its state", async () => {
   const { status, reply, requests } = await overHttp("tweet-vault-sync", () => undefined);
@@ -352,38 +382,193 @@ test("an ignored conflict is not a failure", async () => {
   assert.equal(reply.interactions_added, 0);
 });
 
-for (const [table, label] of [
-  ["tweets", "tweet_insert_unconfirmed"],
-  ["tweet_interactions", "interaction_insert_unconfirmed"],
-  ["sync_state", "sync_state_insert_unconfirmed"],
-]) {
-  test("an empty 404 for " + table + " is a failed write", async () => {
-    const { status, reply, requests } = await overHttp("tweet-vault-sync", (t, method) =>
-      t === table && method === "POST" ? empty404() : undefined,
-    );
-    assert.equal(status, 500);
-    assert.equal(reply.error_message, label);
-    const state = requests.find((r) => r.table === "sync_state")!;
-    assert.equal(state.body.error_message, table === "sync_state" ? null : label);
+const linked = (id: string, n: number) =>
+  post(id, {
+    entities: {
+      urls: sequence(n).map((k) => ({
+        url: `https://t.co/${id}-${k}`,
+        expanded_url: `https://example.com/${id}/${k}`,
+      })),
+    },
   });
+
+for (const [table, step] of [
+  ["tweets", "tweet_insert"],
+  ["tweet_interactions", "interaction_insert"],
+  ["links", "link_insert"],
+  ["sync_state", "sync_state_insert"],
+]) {
+  for (const [name, code, response] of lost) {
+    test(`${name} for ${table} is a failed write`, async () => {
+      const { status, reply, requests } = await overHttp(
+        "tweet-vault-sync",
+        (t, method) => (t === table && method === "POST" ? response() : undefined),
+        feed(linked("1", 1)),
+      );
+      const label = `${step}_${code}`;
+      assert.equal(status, 500);
+      assert.equal(reply.error_message, label);
+      const state = requests.find((r) => r.table === "sync_state")!;
+      assert.equal(state.body.error_message, table === "sync_state" ? null : label);
+    });
+  }
 }
+
+test("saves 100 posts and bookmarks before their 1300 links, in few requests", async () => {
+  const { reply, requests } = await overHttp(
+    "tweet-vault-sync",
+    (table, method, _url, body) =>
+      table === "links" && method === "POST" ? Response.json(body) : undefined,
+    feed(...sequence(100).map((id) => linked(id, 13))),
+    { embeddingLimit: 0 },
+  );
+  assert.equal(reply.error_message, null);
+  assert.equal(reply.links_extracted, 1300);
+  const tables = requests.map((r) => r.table);
+  assert.ok(tables.lastIndexOf("tweet_interactions") < tables.indexOf("links"));
+  // 2 lookups, 100 posts, 100 bookmarks, 5 link lookups, 13 link batches and
+  // the sync_state row.
+  assert.equal(requests.length, 221);
+  for (const { table, method, url, body } of requests) {
+    if (table !== "links" || method !== "POST") continue;
+    assert.equal(body.length, 100);
+    assert.equal(url.searchParams.get("on_conflict"), "tweet_id,url");
+  }
+});
+
+test("a failed link batch does not stop the others or a bookmark", async () => {
+  const db = memoryDb();
+  db.fail = (table, _op, row) =>
+    table === "links" && row.url === "https://t.co/1-150" ? { code: "57014", message: "SECRET" } : null;
+  const data = feed(linked("1", 250), linked("2", 1));
+  const { status, state } = await sync(db, data);
+  assert.equal(status, 500);
+  assert.equal(state.error_message, "link_insert_57014");
+  assert.deepEqual(bookmarks(db), ["1", "2"]);
+  assert.equal(db.tables.links.length, 151);
+  db.fail = () => null;
+  assert.equal((await sync(db, data)).status, 200);
+  assert.equal(db.tables.links.length, 251);
+});
+
+test("combines the copies of one post in either order", async () => {
+  const full = longPost("1");
+  delete full.core.user_results.result.legacy.name;
+  delete full.legacy.created_at;
+  const poor = post("1", { full_text: "short", favorite_count: 7, entities: { urls: [
+    { url: "https://t.co/b", expanded_url: "" },
+    { url: "https://t.co/d", expanded_url: "https://example.com/d" },
+  ] } });
+  poor.note_tweet = { note_tweet_results: { result: { text: " ", entity_set: { urls: [] } } } };
+  // A copy that cannot be saved alone.
+  const bare = { rest_id: "1", legacy: {} };
+  for (const [a, b, c] of [[full, poor, bare], [bare, poor, full], [poor, bare, full]]) {
+    const db = memoryDb();
+    const { status, state } = await sync(
+      db,
+      timeline([
+        { type: "TimelinePinEntry", entry: entry(a) },
+        { type: "TimelineAddEntries", entries: [entry(b), cursor] },
+        { type: "TimelineReplaceEntry", entry: entry(c) },
+      ]),
+    );
+    assert.equal(status, 200, state.error_message);
+    assert.equal(db.tables.tweets.length, 1);
+    const [stored] = db.tables.tweets;
+    assert.equal(stored.content, "the full text of a long post");
+    assert.equal(stored.author_name, "Name");
+    assert.equal(stored.created_at, DATE);
+    assert.equal(stored.metrics.likes, 7);
+    assert.equal(stored.raw_data.note_tweet.note_tweet_results.result.text, stored.content);
+    assert.deepEqual(bookmarks(db), ["1"]);
+    assert.equal(db.tables.tweet_interactions[0].interaction_at, DATE);
+    assert.deepEqual(
+      db.tables.links.map((l) => [l.url.slice(-1), l.expanded_url.slice(-1)]).sort(),
+      [["a", "a"], ["b", "b"], ["c", "c"], ["d", "d"]],
+    );
+  }
+});
+
+test("keeps links with an empty or malformed target apart", async () => {
+  const urls = ["", " ", null, 5, {}, ["x"], undefined, "not a url"].map((expanded_url, i) => ({
+    url: "https://t.co/" + i,
+    expanded_url,
+  }));
+  const db = memoryDb();
+  const { status, state } = await sync(db, feed(post("1", { entities: { urls } }), post("2")));
+  assert.equal(status, 200, state.error_message);
+  assert.deepEqual(db.tables.links.map((l) => l.url), urls.map((l) => l.url));
+  assert.deepEqual(db.tables.links.map((l) => l.expanded_url), [...Array(7).fill(null), "not a url"]);
+  assert.deepEqual(bookmarks(db), ["1", "2"]);
+  assert.equal((await sync(db, feed(post("1", { entities: { urls } })))).state.links_processed, 0);
+});
+
+test("reports links without a usable url and saves the rest", async () => {
+  const good = { url: "https://t.co/a", expanded_url: "https://example.com/a" };
+  const bad = [null, "SECRET", {}, { url: "", expanded_url: "https://example.com/SECRET" }, { url: 5 }];
+  const db = memoryDb();
+  const { status, state } = await sync(
+    db,
+    feed(
+      post("1", { entities: { urls: [...bad, good] } }),
+      post("2", { entities: { urls: { SECRET: good } } }),
+      post("3"),
+    ),
+  );
+  assert.equal(status, 500);
+  assert.equal(state.error_message, "link_unparsed x6");
+  assert.deepEqual(db.tables.links.map((l) => l.url), ["https://t.co/a"]);
+  assert.deepEqual(bookmarks(db), ["1", "2", "3"]);
+});
+
+test("reports a full text it cannot read and saves the preview", async () => {
+  const odd = longPost("1");
+  odd.note_tweet.note_tweet_results.result = { SECRET: "text" };
+  const db = memoryDb();
+  const { status, state } = await sync(db, feed(odd));
+  assert.equal(status, 500);
+  assert.equal(state.error_message, "full_text_unparsed");
+  assert.equal(db.tables.tweets[0].content, "short preview");
+  assert.deepEqual(bookmarks(db), ["1"]);
+});
+
+test("stores a very long text in full and embeds its first 8000 code units", async () => {
+  const long = longPost("1");
+  const text = "x".repeat(7999) + "yz" + "x".repeat(4000);
+  long.note_tweet.note_tweet_results.result.text = text;
+  for (const [extra, read] of [
+    [{}, (body: any) => body.input[0]],
+    [GEMINI, (body: any) => body.content.parts[0].text],
+  ] as const) {
+    const db = memoryDb();
+    const inputs: string[] = [];
+    await runFunction("tweet-vault-sync", {
+      db,
+      env: { ...ENV, ...extra },
+      fetch: (url, init) => {
+        if (url.hostname === "x.com") return Response.json(feed(long));
+        inputs.push(read(JSON.parse(String(init?.body))));
+        return Response.json({ data: [{ index: 0, embedding: VECTOR }], embedding: { values: VECTOR } });
+      },
+    });
+    assert.equal(db.tables.tweets[0].content, text);
+    assert.deepEqual(inputs, [text.slice(0, 8000)]);
+  }
+});
 
 for (const name of ["tweet-vault-sync", "process-tweets"]) {
   test(name + " needs one stored sync_state row", async () => {
-    for (const response of [empty404, () => Response.json([]), () => Response.json([{ id: 1 }, { id: 2 }])]) {
+    for (const [response, code] of [
+      ...lost.map(([, code, response]) => [response, code] as const),
+      [() => Response.json([]), "unconfirmed"],
+      [() => Response.json([{ id: 1 }, { id: 2 }]), "unconfirmed"],
+    ] as const) {
       const { status, reply } = await overHttp(name, (table) =>
         table === "sync_state" ? response() : undefined,
       );
       assert.equal(status, 500);
-      assert.deepEqual(reply.errors, ["sync_state_insert_unconfirmed"]);
+      assert.deepEqual(reply.errors, ["sync_state_insert_" + code]);
     }
-    const { status, reply } = await overHttp(name, (table) =>
-      table === "sync_state"
-        ? Response.json({ code: "57014", message: "SECRET" }, { status: 500 })
-        : undefined,
-    );
-    assert.equal(status, 500);
-    assert.deepEqual(reply.errors, ["sync_state_insert_57014"]);
   });
 
   test(name + " embeds through the pinned client only where none is stored", async () => {
@@ -417,11 +602,12 @@ test("a failed link is added by the next healthy run, once", async () => {
   const first = await sync(db, data);
   assert.equal(first.status, 500);
   assert.equal(first.state.error_message, "link_insert_57014");
-  assert.equal(db.tables.links.length, 1);
+  // Both links are in one batch, which is written as a whole or not at all.
+  assert.equal(db.tables.links.length, 0);
   db.fail = () => null;
   const second = await sync(db, data);
   assert.equal(second.status, 200);
-  assert.equal(second.state.links_processed, 1);
+  assert.equal(second.state.links_processed, 2);
   assert.deepEqual(db.tables.links.map((l) => l.url).sort(), ["https://t.co/a", "https://t.co/b"]);
   const before = structuredClone(db.tables.links);
   const third = await sync(db, data);

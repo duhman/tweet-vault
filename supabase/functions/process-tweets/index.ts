@@ -2,6 +2,7 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.0";
 import {
+  databaseFetch,
   queryRows,
   recordRun,
   saveTweetEmbedding,
@@ -104,6 +105,7 @@ Deno.serve(async (req) => {
 
     const supabase = createClient(supabaseUrl, supabaseKey, {
       db: { schema: SCHEMA },
+      global: { fetch: databaseFetch },
     });
 
     const result: ProcessResult = {

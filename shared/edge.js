@@ -2,11 +2,27 @@
 // label, because the errors end up in logs, sync_state and HTTP replies, and
 // database messages can contain row values.
 
-const DATABASE_CODE = /^(?=.*\d)[0-9A-Z]{5}$|^PGRST[0-9A-Z]{3}$/;
+const DATABASE_CODE = /^(?=.*\d)[0-9A-Z]{5}$|^PGRST[0-9A-Z]{3}$|^HTTP\d{3}$/;
+const DATABASE_TIMEOUT_MS = 20_000;
+
+// The `fetch` of the Supabase client. The client turns some 404 replies into a
+// success without rows, which looks like an ignored duplicate. So every reply
+// that is not 2xx becomes a 500 here, with the database code or else the HTTP
+// status, and without the rest of the body.
+export async function databaseFetch(input, init) {
+  const signal = init?.signal ?? AbortSignal.timeout(DATABASE_TIMEOUT_MS);
+  const response = await fetch(input, { ...init, signal });
+  if (response.ok) return response;
+  const body = await response.json().catch(() => null);
+  const code = DATABASE_CODE.test(body?.code)
+    ? body.code
+    : `HTTP${response.status}`;
+  return Response.json({ code, message: "request failed" }, { status: 500 });
+}
 
 // Runs a query and returns its rows, or null after adding a label to `errors`.
-// The client reports an empty 404 as success without data, so a write counts
-// only when its rows came back. Writes must therefore end with `.select()`.
+// A write counts only when the database answers with a list of rows, so writes
+// must end with `.select()`. The list is empty for an ignored duplicate.
 export async function queryRows(step, query, errors) {
   try {
     const { data, error } = await query;
