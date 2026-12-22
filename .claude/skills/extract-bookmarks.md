@@ -42,6 +42,7 @@ const external = (url) =>
   /^https?:$/.test(url?.protocol) && !onX(url) && url.hostname !== "t.co";
 
 document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
+  if (article.parentElement?.closest('article[data-testid="tweet"]')) return;
   // A box inside the article with its own time or text is a quoted post.
   const quotes = [...article.querySelectorAll('div[role="link"]')].filter((box) =>
     box.querySelector('time, [data-testid="tweetText"]'),
